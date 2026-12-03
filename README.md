@@ -23,6 +23,19 @@ Run `py .\transcript_to_csv.py` with no file names. A window opens:
    - **One CSV per PDF**.
 3. Click **Convert**. The box at the bottom says how many courses it found in each PDF.
 
+### Review window
+With **Review before saving** ticked (the default), Convert opens a review window instead of saving straight away.
+- **Left:** the courses as they will appear in the CSV. Rows highlighted **yellow** are missing information
+  (term, school, hours, grade, …).
+- **Right:** the transcript page. Click any row and the line it came from is **highlighted in red**.
+- **Editing:** double-click a cell (or press Enter/F2) to type. Tab moves to the next cell, Esc cancels.
+- **Next missing info** jumps to the next yellow row and opens the empty cell for typing.
+- **Add row** / **Delete row(s)** / **Re-sort** (sorts by grade, then term).
+- **Save CSV...** saves the current tab. With one CSV per folder or per PDF, each CSV gets its own tab,
+  and **Save ALL CSVs** saves them all.
+- PDF panel: Zoom -/+, Fit width, Ctrl + mouse wheel to zoom, < Page / Page > to browse,
+  **Open PDF** to open it in your normal PDF reader. Drag the divider to resize the two sides.
+
 ## Use it (command line)
 ```
 py .\transcript_to_csv.py "NWV Transcript.pdf" "StMU Transcript.pdf" -o "Olivares, Rachel.csv"

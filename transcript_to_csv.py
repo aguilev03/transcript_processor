@@ -274,8 +274,34 @@ def find_tesseract():
     return pytesseract
 
 
+OCR_DPI = 300
+
+
+def ocr_lines(tess, part):
+    """OCR one page (or page column). Returns [(text, (x0, top, x1, bottom))] in PDF points."""
+    img = part.to_image(resolution=OCR_DPI).original
+    d = tess.image_to_data(img, config="--psm 6", output_type=tess.Output.DICT)
+    scale = 72 / OCR_DPI
+    ox, oy = part.bbox[0], part.bbox[1]
+    lines = {}
+    for i, word in enumerate(d["text"]):
+        if not word.strip():
+            continue
+        key = (d["block_num"][i], d["par_num"][i], d["line_num"][i])
+        x0, y0 = d["left"][i], d["top"][i]
+        x1, y1 = x0 + d["width"][i], y0 + d["height"][i]
+        if key in lines:
+            words, b = lines[key]
+            words.append(word)
+            lines[key] = (words, (min(b[0], x0), min(b[1], y0), max(b[2], x1), max(b[3], y1)))
+        else:
+            lines[key] = ([word], (x0, y0, x1, y1))
+    return [(" ".join(w), (ox + b[0] * scale, oy + b[1] * scale, ox + b[2] * scale, oy + b[3] * scale))
+            for w, b in lines.values()]
+
+
 def extract_lines(pdf_path, columns=1, method="text"):
-    """Return list of (page_number, line_text)."""
+    """Return list of (page_number, line_text, bbox). bbox = (x0, top, x1, bottom) in PDF points."""
     out = []
     tess = find_tesseract() if method == "ocr" else None
     with pdfplumber.open(pdf_path) as pdf:
@@ -286,19 +312,24 @@ def extract_lines(pdf_path, columns=1, method="text"):
                 parts = [page.crop((k * w, 0, (k + 1) * w, page.height)) for k in range(columns)]
             for part in parts:
                 if method == "ocr":
-                    img = part.to_image(resolution=300).original
-                    text = tess.image_to_string(img, config="--psm 6")
-                elif method == "layout":
-                    text = part.extract_text(layout=True) or ""
-                elif method == "tight":
-                    text = part.extract_text(x_tolerance=1.5, y_tolerance=3) or ""
+                    found = ocr_lines(tess, part)
                 else:
-                    text = part.extract_text(x_tolerance=3, y_tolerance=3) or ""
-                for line in text.splitlines():
-                    line = clean_line(line, ocr=(method == "ocr"))
+                    if method == "layout":
+                        raw = part.extract_text_lines(layout=True, return_chars=False)
+                    elif method == "tight":
+                        raw = part.extract_text_lines(x_tolerance=1.5, y_tolerance=3, return_chars=False)
+                    else:
+                        raw = part.extract_text_lines(x_tolerance=3, y_tolerance=3, return_chars=False)
+                    found = [(l["text"], (l["x0"], l["top"], l["x1"], l["bottom"])) for l in raw]
+                for text, bbox in found:
+                    line = clean_line(text, ocr=(method == "ocr"))
                     if line:
-                        out.append((pno, line))
+                        out.append((pno, line, bbox))
     return out
+
+
+def union(a, b):
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
 
 
 def parse_lines(lines, default_school=None):
@@ -310,7 +341,7 @@ def parse_lines(lines, default_school=None):
     last = None
     lines_on_page = {}
 
-    for pno, line in lines:
+    for pno, line, bbox in lines:
         lines_on_page[pno] = lines_on_page.get(pno, 0) + 1
 
         course = None
@@ -330,6 +361,7 @@ def parse_lines(lines, default_school=None):
                 course["title"] = (course["title"][:m.start()] + course["title"][m.end():]).strip(" -:")
             course["term"] = term or ""
             course["school"] = school or ""
+            course["page"], course["bbox"] = pno, bbox
             rows.append(course)
             page_seen_course.add(pno)
             last = course
@@ -356,6 +388,8 @@ def parse_lines(lines, default_school=None):
         if (last is not None and re.fullmatch(r"[A-Za-z&,:'./\- ]+", line)
                 and not NOISE_WORDS.search(line) and len(line) < 60):
             last["title"] = f"{last['title']} {line}".strip()
+            if last["page"] == pno:
+                last["bbox"] = union(last["bbox"], bbox)
         last = None
     return rows
 
@@ -376,7 +410,7 @@ def parse_pdf(pdf_path, columns=1, default_school=None, force_ocr=False, log=pri
         except Exception as e:                      # damaged/encrypted PDF, OCR missing, ...
             log(f"  ({method} reading failed: {e})")
             continue
-        text_chars = max(text_chars, sum(len(l) for _, l in lines))
+        text_chars = max(text_chars, sum(len(l) for _, l, _ in lines))
         rows = parse_lines(lines, default_school)
         if len(rows) > len(best):
             best, best_method = rows, method
@@ -396,6 +430,7 @@ def parse_pdf(pdf_path, columns=1, default_school=None, force_ocr=False, log=pri
     for r in best:
         if not r["school"] and file_school:
             r["school"] = file_school
+        r["pdf"] = str(pdf_path)
     if best:
         log(f"  {pdf_path.name}: {len(best)} courses (read with: {best_method})")
     return best
@@ -424,17 +459,30 @@ def to_output(rows):
             "Credit Hours": r["credits"],
             "Grade": r["grade"],
             "Comments": r["comments"],
+            # where the row came from (not written to the CSV; used by the preview window)
+            "_src": (r.get("pdf"), r.get("page"), r.get("bbox")),
         })
+    return sort_rows(out)
+
+
+def sort_rows(rows):
     rank = {g: i for i, g in enumerate(GRADE_ORDER)}
-    out.sort(key=lambda r: (rank.get(r["Grade"], 99), term_key(r["Semester/Year"]),
-                            r["Course Number & Course Name"]))
-    return out
+    return sorted(rows, key=lambda r: (rank.get(r["Grade"].strip().upper(), 99),
+                                       term_key(r["Semester/Year"]),
+                                       r["Course Number & Course Name"]))
+
+
+REQUIRED = ["Dept", "Course Number & Course Name", "Semester/Year", "School", "Credit Hours", "Grade"]
+
+
+def missing_fields(row):
+    return [f for f in REQUIRED if not str(row.get(f, "")).strip()]
 
 
 def write_csv(rows, path):
     # utf-8-sig so Excel opens it with correct characters (e.g. St. Mary's)
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=FIELDS)
+        w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
 
@@ -465,12 +513,19 @@ def make_jobs(pdfs, group, output=None):
     return [(out, pdfs)]
 
 
-def run_jobs(jobs, columns=1, school=None, force_ocr=False, log=print):
+def parse_jobs(jobs, columns=1, school=None, force_ocr=False, log=print):
+    """Returns [(csv_path, output_rows)]."""
+    results = []
     for out_path, group in jobs:
         rows = []
         for pdf in group:
             rows += parse_pdf(pdf, columns, school, force_ocr, log)
-        out_rows = to_output(rows)
+        results.append((out_path, to_output(rows)))
+    return results
+
+
+def run_jobs(jobs, columns=1, school=None, force_ocr=False, log=print):
+    for out_path, out_rows in parse_jobs(jobs, columns, school, force_ocr, log):
         try:
             write_csv(out_rows, out_path)
         except PermissionError:
@@ -490,7 +545,7 @@ def dump_text(pdf, columns, out=None, force_ocr=False):
     for method in methods:
         lines = extract_lines(pdf, columns, method)
         chunks.append(f"===== {Path(pdf).name}  [method: {method}] =====")
-        chunks += [f"[p{p}] {l}" for p, l in lines] or ["(no text found - scanned image?)"]
+        chunks += [f"[p{p}] {l}" for p, l, _ in lines] or ["(no text found - scanned image?)"]
     text = "\n".join(chunks) + "\n"
     if out:
         Path(out).write_text(text, encoding="utf-8")
@@ -499,8 +554,411 @@ def dump_text(pdf, columns, out=None, force_ocr=False):
 
 
 # ---------------------------------------------------------------------------
-# WINDOW (opens when the script is run with no arguments)
+# WINDOWS (open when the script is run with no arguments)
 # ---------------------------------------------------------------------------
+
+def open_review(root, results, log=print):
+    """Review window: editable table on the left, source PDF with the row highlighted on the right."""
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+    from PIL import Image, ImageDraw, ImageTk
+
+    win = tk.Toplevel(root)
+    win.title("Review courses - click a row to see it in the PDF, double-click a cell to edit")
+    win.geometry("1500x850")
+    try:
+        win.state("zoomed")              # maximized on Windows
+    except tk.TclError:
+        pass
+
+    style = ttk.Style(win)
+    style.configure("Review.Treeview", rowheight=24)
+
+    paned = ttk.PanedWindow(win, orient="horizontal")
+    paned.pack(fill="both", expand=True)
+    left = ttk.Frame(paned, padding=4)
+    right = ttk.Frame(paned, padding=4)
+    paned.add(left, weight=1)
+    paned.add(right, weight=1)
+
+    # ---------------- PDF viewer ----------------
+    view = {"pdf": None, "page": 1, "bbox": None, "zoom": 1.6, "pages": 1, "photo": None,
+            "fit": True}
+    cache, sizes = {}, {}
+
+    title_lbl = ttk.Label(right, text="Click a course row to see where it came from")
+    title_lbl.pack(fill="x")
+    bar = ttk.Frame(right)
+    bar.pack(fill="x", pady=(2, 0))
+    canvas_frame = ttk.Frame(right)
+    canvas_frame.pack(fill="both", expand=True, pady=(4, 0))
+    canvas = tk.Canvas(canvas_frame, background="#808080", highlightthickness=0)
+    vs = ttk.Scrollbar(canvas_frame, orient="vertical", command=canvas.yview)
+    hs = ttk.Scrollbar(canvas_frame, orient="horizontal", command=canvas.xview)
+    canvas.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
+    canvas.grid(row=0, column=0, sticky="nsew")
+    vs.grid(row=0, column=1, sticky="ns")
+    hs.grid(row=1, column=0, sticky="ew")
+    canvas_frame.rowconfigure(0, weight=1)
+    canvas_frame.columnconfigure(0, weight=1)
+
+    def page_size(pdf, page):
+        if (pdf, page) not in sizes:
+            with pdfplumber.open(pdf) as doc:
+                view["pages"] = len(doc.pages)
+                pg = doc.pages[page - 1]
+                sizes[(pdf, page)] = (pg.width, pg.height, len(doc.pages))
+        return sizes[(pdf, page)]
+
+    def page_image(pdf, page, res):
+        key = (pdf, page, res)
+        if key not in cache:
+            with pdfplumber.open(pdf) as doc:
+                view["pages"] = len(doc.pages)
+                cache[key] = doc.pages[page - 1].to_image(resolution=res).original.convert("RGB")
+        return cache[key]
+
+    def render(scroll=True):
+        canvas.delete("all")
+        if not view["pdf"]:
+            canvas.create_text(20, 20, anchor="nw", fill="white",
+                               text="This row was added by hand - there is no source line.")
+            title_lbl.config(text="")
+            return
+        try:
+            pw, _, view["pages"] = page_size(view["pdf"], view["page"])
+            if view["fit"]:                                # fit page width to the panel
+                canvas.update_idletasks()
+                # never smaller than readable (1.2x); scroll sideways instead
+                view["zoom"] = max(1.2, min(4.0, (canvas.winfo_width() - 6) / pw))
+                if pw > 1500:                              # oversized scans: just fit
+                    view["zoom"] = max(0.3, (canvas.winfo_width() - 6) / pw)
+            res = int(72 * view["zoom"])
+            view["zoom"] = res / 72
+            img = page_image(view["pdf"], view["page"], res).copy()
+        except Exception as e:
+            canvas.create_text(20, 20, anchor="nw", fill="white", text=f"Cannot show PDF: {e}")
+            return
+        z = view["zoom"]
+        bb = view["bbox"]
+        if bb:
+            overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            d = ImageDraw.Draw(overlay)
+            box = (bb[0] * z - 4, bb[1] * z - 3, bb[2] * z + 4, bb[3] * z + 3)
+            d.rectangle(box, fill=(255, 220, 0, 90), outline=(230, 0, 0, 255), width=3)
+            img = Image.alpha_composite(img.convert("RGBA"), overlay)
+        view["photo"] = ImageTk.PhotoImage(img)
+        canvas.create_image(0, 0, anchor="nw", image=view["photo"])
+        canvas.configure(scrollregion=(0, 0, img.width, img.height))
+        title_lbl.config(text=f"{Path(view['pdf']).name}   -   page {view['page']} of {view['pages']}")
+        if scroll and bb:
+            canvas.update_idletasks()
+            ch = canvas.winfo_height()
+            canvas.yview_moveto(max(0, (bb[1] * z - ch / 3) / img.height))
+            canvas.xview_moveto(max(0, (bb[0] * z - 20) / img.width))
+
+    def show_source(row):
+        pdf, page, bbox = row.get("_src") or (None, None, None)
+        if pdf != view["pdf"]:
+            view["fit"] = True                             # new PDF: start at fit-width
+        view.update(pdf=pdf, page=page or 1, bbox=bbox)
+        render()
+
+    def zoom(f):
+        view["zoom"] = max(0.3, min(4.0, view["zoom"] * f))
+        view["fit"] = False
+        render()
+
+    def fit():
+        view["fit"] = True
+        render()
+
+    def flip(step):
+        if view["pdf"]:
+            view["page"] = max(1, min(view["pages"], view["page"] + step))
+            view["bbox"] = None
+            render()
+
+    def open_pdf():
+        if view["pdf"] and hasattr(os, "startfile"):
+            os.startfile(view["pdf"])
+
+    for txt, cmd in [("Zoom -", lambda: zoom(0.8)), ("Zoom +", lambda: zoom(1.25)),
+                     ("Fit width", fit), ("< Page", lambda: flip(-1)), ("Page >", lambda: flip(1)),
+                     ("Open PDF", open_pdf)]:
+        ttk.Button(bar, text=txt, command=cmd, width=len(txt)).pack(side="left", padx=1)
+
+    def on_wheel(e):
+        if e.state & 0x4:                                  # Ctrl + wheel = zoom
+            zoom(1.1 if e.delta > 0 else 0.9)
+        else:
+            canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
+    canvas.bind("<MouseWheel>", on_wheel)
+    canvas.bind("<Button-4>", lambda e: canvas.yview_scroll(-3, "units"))   # Linux
+    canvas.bind("<Button-5>", lambda e: canvas.yview_scroll(3, "units"))
+
+    # ---------------- tables (one tab per CSV) ----------------
+    nb = ttk.Notebook(left)
+    nb.pack(fill="both", expand=True)
+    tabs = []      # each: dict(path, rows, tree, items{iid: row}, dirty)
+    widths = {"Dept": 50, "Course Number & Course Name": 290, "Semester/Year": 100, "School": 165,
+              "Credit Hours": 55, "Grade": 95, "Comments": 100, "Source": 120}
+    headings = {"Course Number & Course Name": "Course", "Semester/Year": "Term", "Credit Hours": "Hrs"}
+    cols = FIELDS + ["Source"]
+    status = ttk.Label(left, text="")
+
+    def src_label(row):
+        pdf, page, _ = row.get("_src") or (None, None, None)
+        return f"{Path(pdf).name} p{page}" if pdf else "(added)"
+
+    def fill(tab, keep=None):
+        tree = tab["tree"]
+        tree.delete(*tree.get_children())
+        tab["items"] = {}
+        for row in tab["rows"]:
+            tags = ("missing",) if missing_fields(row) else ()
+            iid = tree.insert("", "end", values=[row.get(f, "") for f in FIELDS] + [src_label(row)],
+                              tags=tags)
+            tab["items"][iid] = row
+            if row is keep:
+                tree.selection_set(iid)
+                tree.see(iid)
+        update_status()
+
+    def current():
+        return tabs[nb.index(nb.select())] if tabs else None
+
+    def update_status():
+        tab = current()
+        if not tab:
+            return
+        miss = sum(1 for r in tab["rows"] if missing_fields(r))
+        msg = f"{len(tab['rows'])} courses"
+        if miss:
+            msg += f"   |   {miss} rows highlighted yellow are missing information"
+        if tab["dirty"]:
+            msg += "   |   unsaved changes"
+        status.config(text=msg)
+
+    editor = {"w": None}
+
+    def begin_edit(tab, iid, col):
+        end_edit(tab, save=True)
+        tree = tab["tree"]
+        if col >= len(FIELDS):
+            return                                         # Source column is not editable
+        tree.see(iid)
+        tree.update_idletasks()
+        box = tree.bbox(iid, f"#{col + 1}")
+        if not box:
+            return
+        x, y, w, h = box
+        e = ttk.Entry(tree)
+        e.insert(0, tab["items"][iid].get(FIELDS[col], ""))
+        e.select_range(0, "end")
+        e.place(x=x, y=y, width=max(w, 120), height=h)
+        e.focus_set()
+        editor.update(w=e, iid=iid, col=col)
+
+        def tab_next(ev, step):
+            end_edit(tab, save=True)
+            begin_edit(tab, iid, (col + step) % len(FIELDS))
+            return "break"
+
+        e.bind("<Return>", lambda ev: end_edit(tab, save=True))
+        e.bind("<KP_Enter>", lambda ev: end_edit(tab, save=True))
+        e.bind("<Escape>", lambda ev: end_edit(tab, save=False))
+        e.bind("<Tab>", lambda ev: tab_next(ev, 1))
+        e.bind("<Shift-Tab>", lambda ev: tab_next(ev, -1))
+        e.bind("<ISO_Left_Tab>", lambda ev: tab_next(ev, -1))
+        e.bind("<FocusOut>", lambda ev: end_edit(tab, save=True))
+
+    def end_edit(tab, save):
+        e = editor.get("w")
+        if not e:
+            return
+        editor["w"] = None
+        iid, col = editor["iid"], editor["col"]
+        if save and tab["tree"].exists(iid):
+            value = e.get().strip()
+            field = FIELDS[col]
+            if field == "Grade":
+                value = value.upper()
+            row = tab["items"][iid]
+            if row.get(field, "") != value:
+                row[field] = value
+                tab["dirty"] = True
+                tab["tree"].set(iid, field, value)
+                tab["tree"].item(iid, tags=("missing",) if missing_fields(row) else ())
+        e.destroy()
+        tab["tree"].focus_set()
+        update_status()
+
+    def add_row(tab):
+        sel = tab["tree"].selection()
+        base = tab["items"][sel[0]] if sel else {}
+        row = {f: "" for f in FIELDS}
+        row["School"] = base.get("School", "")          # handy defaults from the selected row
+        row["Semester/Year"] = base.get("Semester/Year", "")
+        row["_src"] = (None, None, None)
+        tab["rows"].append(row)
+        tab["dirty"] = True
+        fill(tab, keep=row)
+        iid = tab["tree"].selection()[0]
+        begin_edit(tab, iid, 1)
+
+    def delete_rows(tab):
+        sel = tab["tree"].selection()
+        if not sel:
+            return
+        if not messagebox.askyesno("Delete", f"Delete {len(sel)} selected row(s)?", parent=win):
+            return
+        doomed = {id(tab["items"][i]) for i in sel}
+        tab["rows"] = [r for r in tab["rows"] if id(r) not in doomed]
+        tab["dirty"] = True
+        fill(tab)
+
+    def resort(tab):
+        sel = tab["tree"].selection()
+        keep = tab["items"][sel[0]] if sel else None
+        tab["rows"] = sort_rows(tab["rows"])
+        fill(tab, keep)
+
+    def next_missing(tab):
+        tree = tab["tree"]
+        kids = list(tree.get_children())
+        sel = tree.selection()
+        start = kids.index(sel[0]) + 1 if sel else 0
+        for iid in kids[start:] + kids[:start]:
+            row = tab["items"][iid]
+            gaps = missing_fields(row)
+            if gaps:
+                tree.selection_set(iid)
+                tree.see(iid)
+                show_source(row)
+                begin_edit(tab, iid, FIELDS.index(gaps[0]))
+                return
+        messagebox.showinfo("All filled", "No rows are missing information.", parent=win)
+
+    def save(tab, ask=True):
+        end_edit(tab, save=True)
+        path = tab["path"]
+        if ask:
+            chosen = filedialog.asksaveasfilename(parent=win, title="Save CSV as", defaultextension=".csv",
+                                                  initialdir=str(Path(path).parent),
+                                                  initialfile=Path(path).name, filetypes=[("CSV", "*.csv")])
+            if not chosen:
+                return False
+            path = tab["path"] = Path(chosen)
+            nb.tab(tabs.index(tab), text=path.name)
+        miss = sum(1 for r in tab["rows"] if missing_fields(r))
+        try:
+            write_csv(tab["rows"], path)
+        except PermissionError:
+            messagebox.showerror("Cannot save", f"{path}\n\nis open in another program (Excel?). "
+                                                f"Close it and save again.", parent=win)
+            return False
+        tab["dirty"] = False
+        update_status()
+        note = f"  ({miss} rows still missing information)" if miss else ""
+        log(f"Saved {len(tab['rows'])} courses to {path}{note}")
+        status.config(text=f"Saved to {path}{note}")
+        return True
+
+    def save_all():
+        for tab in tabs:
+            if not save(tab, ask=False):
+                return
+
+    for out_path, rows in results:
+        frame = ttk.Frame(nb)
+        nb.add(frame, text=Path(out_path).name)
+        tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="extended",
+                            style="Review.Treeview")
+        for c in cols:
+            tree.heading(c, text=headings.get(c, c))
+            tree.column(c, width=widths[c], minwidth=widths[c] if c != "Source" else 40,
+                        stretch=(c == "Course Number & Course Name"))
+        tree.tag_configure("missing", background="#fff3b0")
+        ys = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        xs = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        tab = {"path": Path(out_path), "rows": rows, "tree": tree, "items": {}, "dirty": False}
+        tabs.append(tab)
+
+        def on_select(e, tab=tab):
+            sel = tab["tree"].selection()
+            if len(sel) == 1:
+                show_source(tab["items"][sel[0]])
+
+        def on_double(e, tab=tab):
+            tree = tab["tree"]
+            if tree.identify_region(e.x, e.y) != "cell":
+                return
+            iid = tree.identify_row(e.y)
+            col = int(tree.identify_column(e.x)[1:]) - 1
+            if iid:
+                begin_edit(tab, iid, col)
+
+        def on_key_edit(e, tab=tab):
+            sel = tab["tree"].selection()
+            if sel:
+                row = tab["items"][sel[0]]
+                gaps = missing_fields(row)
+                begin_edit(tab, sel[0], FIELDS.index(gaps[0]) if gaps else 1)
+            return "break"
+
+        tree.bind("<<TreeviewSelect>>", on_select)
+        tree.bind("<Double-1>", on_double)
+        tree.bind("<Return>", on_key_edit)
+        tree.bind("<F2>", on_key_edit)
+        tree.bind("<Delete>", lambda e, tab=tab: delete_rows(tab))
+        fill(tab)
+
+    nb.bind("<<NotebookTabChanged>>", lambda e: update_status())
+
+    status.pack(fill="x", pady=(4, 0))
+    btns = ttk.Frame(left)
+    btns.pack(fill="x", pady=4)
+    ttk.Button(btns, text="Next missing info", command=lambda: next_missing(current())).pack(side="left")
+    ttk.Button(btns, text="Add row", command=lambda: add_row(current())).pack(side="left", padx=4)
+    ttk.Button(btns, text="Delete row(s)", command=lambda: delete_rows(current())).pack(side="left")
+    ttk.Button(btns, text="Re-sort", command=lambda: resort(current())).pack(side="left", padx=4)
+    if len(tabs) > 1:
+        ttk.Button(btns, text="Save ALL CSVs", command=save_all).pack(side="right", padx=4)
+    ttk.Button(btns, text="Save CSV...", command=lambda: save(current())).pack(side="right")
+    ttk.Label(left, foreground="gray",
+              text="Click a row: shows it in the PDF.  Double-click a cell, or press Enter/F2: edit.  "
+                   "Tab: next cell.  Esc: cancel.  Ctrl+mouse wheel on the PDF: zoom.").pack(fill="x")
+
+    def on_close():
+        unsaved = [t for t in tabs if t["dirty"]]
+        if unsaved:
+            ans = messagebox.askyesnocancel(
+                "Unsaved changes", f"{len(unsaved)} CSV(s) have unsaved changes. Save before closing?",
+                parent=win)
+            if ans is None:
+                return
+            if ans and not all(save(t, ask=False) for t in unsaved):
+                return
+        win.destroy()
+    win.protocol("WM_DELETE_WINDOW", on_close)
+    win.update_idletasks()
+    paned.sashpos(0, int(win.winfo_width() * 0.55))        # table 55% / PDF 45%
+
+    first = tabs[0] if tabs else None
+    if first and first["tree"].get_children():
+        iid = first["tree"].get_children()[0]
+        first["tree"].selection_set(iid)
+        first["tree"].focus(iid)
+        first["tree"].focus_set()
+    return win
+
 
 def run_gui():
     import threading
@@ -509,7 +967,7 @@ def run_gui():
 
     root = tk.Tk()
     root.title("Transcript PDF to CSV  (offline)")
-    root.geometry("760x560")
+    root.geometry("780x580")
     pdfs = []
 
     frm = ttk.Frame(root, padding=10)
@@ -592,27 +1050,26 @@ def run_gui():
     def log(msg):
         root.after(0, lambda: (logbox.insert("end", msg + "\n"), logbox.see("end")))
 
+    preview = tk.BooleanVar(value=True)
+
     def convert():
         if not pdfs:
             messagebox.showwarning("No PDFs", "Add at least one transcript PDF first.")
             return
-        output = None
-        if group.get() == "all":
-            first = pdfs[0]
-            output = filedialog.asksaveasfilename(
-                title="Save CSV as", defaultextension=".csv",
-                initialdir=str(first.parent), initialfile=f"{first.parent.name} - courses.csv",
-                filetypes=[("CSV", "*.csv")])
-            if not output:
-                return
-        jobs = make_jobs(list(pdfs), group.get(), output)
+        jobs = make_jobs(list(pdfs), group.get())
         conv_btn.state(["disabled"])
+        cols = 2 if two_col.get() else 1
+        school = school_var.get().strip() or None
 
         def work():
             try:
-                run_jobs(jobs, 2 if two_col.get() else 1, school_var.get().strip() or None,
-                         ocr_var.get(), log)
-                log("Done.")
+                if preview.get():
+                    results = parse_jobs(jobs, cols, school, ocr_var.get(), log)
+                    log("Opening the review window...")
+                    root.after(0, lambda: open_review(root, results, log))
+                else:
+                    run_jobs(jobs, cols, school, ocr_var.get(), log)
+                    log("Done.")
             except Exception as e:
                 log(f"ERROR: {e}")
             root.after(0, lambda: conv_btn.state(["!disabled"]))
@@ -632,15 +1089,17 @@ def run_gui():
         if out:
             dump_text(pdf, 2 if two_col.get() else 1, out, ocr_var.get())
             log(f"Saved the text the program reads to {out}")
-            os.startfile(out) if hasattr(os, "startfile") else None
+            if hasattr(os, "startfile"):
+                os.startfile(out)
 
     act = ttk.Frame(frm)
     act.grid(row=5, column=0, columnspan=4, sticky="ew", pady=4)
     conv_btn = ttk.Button(act, text="Convert", command=convert)
     conv_btn.pack(side="left")
+    ttk.Checkbutton(act, text="Review before saving", variable=preview).pack(side="left", padx=6)
     ttk.Button(act, text="Save extracted text (troubleshoot selected PDF)",
                command=save_text).pack(side="left", padx=6)
-    ocr_ok = "OCR available" if find_tesseract() else "OCR not installed (scanned PDFs can't be read)"
+    ocr_ok = "OCR available" if find_tesseract() else "OCR not installed"
     ttk.Label(act, text=ocr_ok, foreground="gray").pack(side="right")
 
     root.mainloop()
