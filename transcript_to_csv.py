@@ -12,7 +12,7 @@ Usage
   py transcript_to_csv.py a.pdf --dump-text       # show the text the program reads
   py transcript_to_csv.py a.pdf --ocr             # force OCR (scanned transcripts)
 
-Requires:  pip install pdfplumber
+Requires:  pip install pdfplumber openpyxl
 Optional for scanned PDFs:  pip install pytesseract  + install Tesseract OCR (see README)
 """
 
@@ -520,12 +520,26 @@ def parse_jobs(jobs, columns=1, school=None, force_ocr=False, log=print):
         rows = []
         for pdf in group:
             rows += parse_pdf(pdf, columns, school, force_ocr, log)
-        results.append((out_path, to_output(rows)))
+        results.append((out_path, suggest_requirements(to_output(rows))))
     return results
 
 
-def run_jobs(jobs, columns=1, school=None, force_ocr=False, log=print):
+def excel_path_for(csv_path):
+    p = Path(csv_path)
+    stem = p.stem[:-len(" - courses")] if p.stem.endswith(" - courses") else p.stem
+    return p.with_name(f"{stem} - BSN Articulation.xlsx")
+
+
+def run_jobs(jobs, columns=1, school=None, force_ocr=False, log=print, template=None):
     for out_path, out_rows in parse_jobs(jobs, columns, school, force_ocr, log):
+        if template:
+            xl = excel_path_for(out_path)
+            try:
+                for m in write_excel(out_rows, template, xl):
+                    log("  note: " + m)
+                log(f"Wrote {xl}")
+            except PermissionError:
+                log(f"ERROR: cannot write {xl} - is it open in Excel?")
         try:
             write_csv(out_rows, out_path)
         except PermissionError:
@@ -551,6 +565,338 @@ def dump_text(pdf, columns, out=None, force_ocr=False):
         Path(out).write_text(text, encoding="utf-8")
     else:
         print(text)
+
+
+# ---------------------------------------------------------------------------
+# UIW BSN REQUIREMENTS + EXCEL TEMPLATE
+# ---------------------------------------------------------------------------
+
+TEMPLATE_NAME = "BSN_Articulation_Template.xlsx"
+SETTINGS_FILE = Path(__file__).with_name("transcript_settings.json")
+REQ_SHEET, SCI_SHEET, GPA_SHEET = "UIW BSN Requirement Review", "Science GPA", "GPA"
+
+# Requirement rows on the "UIW BSN Requirement Review" sheet: row -> (label, science?)
+REQUIREMENTS = {
+    11: ("BIOL2321 Anatomy & Physiology I", True),
+    12: ("BIOL2121 Anatomy & Physiology I Lab", True),
+    13: ("BIOL 2322 Anatomy & Physiology II", True),
+    14: ("BIOL 2122 Anatomy & Physiology II Lab", True),
+    15: ("BIOL 2474 Introduction to Microbiology", True),
+    16: ("BIOL 2474L Introduction to Microbiology Lab", True),
+    17: ("CHEM 1320 Biological Chemistry", True),
+    18: ("NUTR 2341 Introduction to Nutrition", True),
+    19: ("PSYC 1301 Introduction to Psychology", False),
+    20: ("PSYC 2356 Lifespan Development or PSYC 2370 and PSYC 3370 Child/Adolescent", False),
+    21: ("ENGL 1311 Composition I", False),
+    22: ("ENGL 1312 Composition II", False),
+    23: ("DWHP 1200 Dim. Of Wellness (transfers) or FYES 1211 First Year Engagment (UIW)", False),
+    24: ("MATH 2303 Intro to Probability/Statistics", False),
+}
+LAB_PAIRS = {11: 12, 13: 14, 15: 16}          # lecture row -> lab row
+
+# Choices shown in the review window's "UIW Requirement" column -> template rows
+REQ_OPTIONS = {"": []}
+for _r, (_label, _sci) in REQUIREMENTS.items():
+    if _r in LAB_PAIRS:
+        _lab = LAB_PAIRS[_r]
+        REQ_OPTIONS[f"{_label} + Lab (4 hr lecture/lab)"] = [_r, _lab]
+    REQ_OPTIONS[_label] = [_r]
+ROWS_TO_OPTION = {tuple(v): k for k, v in REQ_OPTIONS.items()}
+
+GPA_CHOICES = ["Science GPA", "GPA", "Not counted"]
+# grade -> column on the GPA sheets (row 9 headers A..L)
+GRADE_COLUMN = {"A": "A", "A-": "B", "B+": "C", "B": "D", "B-": "E", "C+": "F", "C": "G",
+                "C-": "H", "D+": "I", "D": "J", "D-": "K", "F": "L"}
+GPA_FIRST_ROW, GPA_LAST_ROW = 10, 33
+
+
+def _roman_level(text, number=""):
+    t = text.lower()
+    if re.search(r"\b(ii|2)\b", t):
+        return 2
+    if re.search(r"\b(i|1)\b", t):
+        return 1
+    # Texas common course numbers: BIOL 2401/2301/2101 = A&P I, 2402/2302/2102 = A&P II
+    if number[-2:] in ("01", "11") and number[:1] == "2":
+        return 1
+    if number[-2:] in ("02", "12") and number[:1] == "2":
+        return 2
+    return None
+
+
+def requirement_rows_for(row):
+    """Rows of the template this course could fill (suggestion only)."""
+    name = row["Course Number & Course Name"]
+    parts = name.split(None, 2)
+    number = parts[1] if len(parts) > 1 else ""
+    title = parts[2] if len(parts) > 2 else name
+    t = title.lower()
+    dept = row["Dept"].upper()
+    try:
+        credits = float(row["Credit Hours"])
+    except ValueError:
+        credits = 0
+    is_lab = bool(re.search(r"\blab(oratory)?\b", t)) or credits == 1
+
+    def lecture_lab(lecture_row):
+        lab_row = LAB_PAIRS[lecture_row]
+        if is_lab:
+            return [lab_row]
+        if credits >= 4:
+            return [lecture_row, lab_row]
+        return [lecture_row]
+
+    if ("anatomy" in t and "physiology" in t) or re.search(r"\ba\s*&\s*p\b", t):
+        level = _roman_level(title, number)
+        if level == 1:
+            return lecture_lab(11)
+        if level == 2:
+            return lecture_lab(13)
+        return []
+    if "microbio" in t:
+        return lecture_lab(15)
+    if "nutrition" in t:
+        return [18]
+    if dept == "CHEM" and not re.search(r"\b(ii|organic)\b", t):
+        return [17]
+    if dept == "PSYC" and re.search(r"general psych|intro\w*\.? (to )?psych|principles of psych", t):
+        return [19]
+    if dept == "PSYC" and re.search(r"life ?span|development|human growth|child|adolescen", t):
+        return [20]
+    if dept == "ENGL" and re.search(r"composition|rhetoric|writing", t):
+        level = _roman_level(title)
+        return [22] if level == 2 else [21]
+    if dept in ("FYE", "FYES", "DWHP") or re.search(r"first.year|wellness|learning framework", t):
+        return [23]
+    if re.search(r"statistic|probability", t):
+        return [24]
+    return []
+
+
+def is_graded(grade):
+    return grade.strip().upper() in GRADE_COLUMN
+
+
+def suggest_requirements(rows):
+    """Fill 'UIW Requirement' and 'GPA Sheet' for each row. Latest attempt wins; others noted."""
+    candidates = {}                                    # template row -> [course rows]
+    for row in rows:
+        row["UIW Requirement"] = ""
+        for r in requirement_rows_for(row):
+            candidates.setdefault(r, []).append(row)
+
+    won = {}                                           # id(course) -> [template rows]
+    losers = {}                                        # template row -> [other attempts]
+    for r, cands in candidates.items():
+        cands = sorted(cands, key=lambda c: term_key(c["Semester/Year"]))
+        best = cands[-1]
+        won.setdefault(id(best), []).append(r)
+        losers[r] = cands[:-1]
+
+    science_ids = set()
+    for row in rows:
+        rws = tuple(sorted(won.get(id(row), [])))
+        if not rws:
+            continue
+        row["UIW Requirement"] = ROWS_TO_OPTION.get(rws) or ROWS_TO_OPTION.get((rws[0],), "")
+        notes = []
+        for r in rws:
+            for other in losers.get(r, []):
+                if other is row:
+                    continue
+                note = (f"Also taken: {other['Course Number & Course Name'].split(None, 2)[0]} "
+                        f"{other['Course Number & Course Name'].split(None, 2)[1]} "
+                        f"({other['Grade']}, {other['Semester/Year']})")
+                if note not in notes and note not in row["Comments"]:
+                    notes.append(note)
+                if REQUIREMENTS[r][1]:
+                    science_ids.add(id(other))
+            if REQUIREMENTS[r][1]:
+                science_ids.add(id(row))
+        if notes:
+            row["Comments"] = "; ".join([c for c in [row["Comments"]] + notes if c])
+
+    for row in rows:
+        if not is_graded(row["Grade"]):
+            row["GPA Sheet"] = "Not counted"
+        elif id(row) in science_ids:
+            row["GPA Sheet"] = "Science GPA"
+        else:
+            row["GPA Sheet"] = "GPA"
+    return rows
+
+
+def load_settings():
+    import json
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(**kw):
+    import json
+    s = load_settings()
+    s.update(kw)
+    try:
+        SETTINGS_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def find_template():
+    for p in [load_settings().get("template"), Path(__file__).with_name(TEMPLATE_NAME),
+              Path(__file__).parent / "templates" / TEMPLATE_NAME]:
+        if p and Path(p).is_file():
+            return Path(p)
+    return None
+
+
+def _restore_header_footer(template, out_path):
+    """openpyxl drops headers/footers it cannot parse; copy them back from the template."""
+    import zipfile
+
+    def sheet_files(z):
+        wbxml = z.read("xl/workbook.xml").decode("utf-8")
+        rels = z.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+        targets = dict(re.findall(r'<Relationship[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"', rels))
+        targets.update({k: v for v, k in re.findall(r'<Relationship[^>]*Target="([^"]+)"[^>]*Id="([^"]+)"', rels)})
+        out = {}
+        for name, rid in re.findall(r'<sheet [^>]*name="([^"]+)"[^>]*r:id="([^"]+)"', wbxml):
+            t = targets.get(rid, "")
+            out[name] = t.lstrip("/") if t.startswith("/") else "xl/" + t
+        return out
+
+    with zipfile.ZipFile(template) as zt:
+        src = {n: re.search(r"<headerFooter.*?</headerFooter>", zt.read(f).decode("utf-8"), re.S)
+               for n, f in sheet_files(zt).items()}
+    src = {n: m.group(0) for n, m in src.items() if m}
+    if not src:
+        return
+    with zipfile.ZipFile(out_path) as zo:
+        files = {i.filename: zo.read(i.filename) for i in zo.infolist()}
+        targets = sheet_files(zo)
+    changed = False
+    for name, hf in src.items():
+        f = targets.get(name)
+        if not f or f not in files:
+            continue
+        xml = files[f].decode("utf-8")
+        if "<headerFooter" in xml:
+            continue
+        m = re.search(r"<pageSetup[^>]*/>|<pageSetup.*?</pageSetup>", xml, re.S) or \
+            re.search(r"<pageMargins[^>]*/>", xml)
+        if not m:
+            continue
+        files[f] = (xml[:m.end()] + hf + xml[m.end():]).encode("utf-8")
+        changed = True
+    if changed:
+        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zo:
+            for name, data in files.items():
+                zo.writestr(name, data)
+
+
+def write_excel(rows, template, out_path):
+    """Fill a copy of the BSN articulation template. Returns a list of warnings."""
+    import warnings
+    try:
+        import openpyxl
+        from openpyxl.comments import Comment
+    except ImportError:
+        raise RuntimeError("Excel export needs openpyxl:  py -m pip install openpyxl")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wb = openpyxl.load_workbook(template)
+    for name in (REQ_SHEET, SCI_SHEET, GPA_SHEET):
+        if name not in wb.sheetnames:
+            raise RuntimeError(f"The template has no sheet named '{name}'.")
+    msgs = []
+
+    # --- requirement review sheet ---
+    ws = wb[REQ_SHEET]
+    filled = {}
+    for r in REQUIREMENTS:
+        for col in "BCDEFG":
+            ws[f"{col}{r}"].value = None
+    for row in rows:
+        rws = REQ_OPTIONS.get(row.get("UIW Requirement", ""), [])
+        for r in rws:
+            if r in filled:
+                prev = ws[f"G{r}"].value or ""
+                ws[f"G{r}"].value = "; ".join(x for x in [prev, "Also assigned: " +
+                                                          row["Course Number & Course Name"]] if x)
+                continue
+            filled[r] = row
+            ws[f"B{r}"].value = row["Course Number & Course Name"]
+            ws[f"C{r}"].value = row["Semester/Year"]
+            ws[f"D{r}"].value = row["School"]
+            try:
+                hrs = float(row["Credit Hours"])
+                hrs = int(hrs) if hrs.is_integer() else hrs
+            except ValueError:
+                hrs = row["Credit Hours"] or None
+            comment = row["Comments"]
+            if len(rws) == 2 and r == rws[1]:              # lab row of a combined 4-hr course
+                hrs = None
+                comment = f"Lab included in {row['Course Number & Course Name'].split(None, 2)[0]} " \
+                          f"{row['Course Number & Course Name'].split(None, 2)[1]} " \
+                          f"({row['Credit Hours']} hrs, see row above)"
+            ws[f"E{r}"].value = hrs
+            ws[f"F{r}"].value = row["Grade"]
+            ws[f"G{r}"].value = comment or None
+    missing = [REQUIREMENTS[r][0] for r in REQUIREMENTS if r not in filled]
+    if missing:
+        msgs.append(f"{len(missing)} UIW requirement(s) have no course: " + "; ".join(missing))
+
+    # "2nd Grade?" column on the Science GPA sheet (row T10 = requirement row 11)
+    sci = wb[SCI_SHEET]
+    for r, row in filled.items():
+        if REQUIREMENTS[r][1]:
+            others = re.findall(r"Also taken: [^;]*?\(([^,]+), ([^)]+)\)", row.get("Comments", ""))
+            if others:
+                sci[f"W{r - 1}"].value = ", ".join(f"{g} ({t})" for g, t in others)
+
+    # --- GPA sheets: one row per course, hours under the grade column ---
+    for sheet_name, which in ((SCI_SHEET, "Science GPA"), (GPA_SHEET, "GPA")):
+        ws = wb[sheet_name]
+        for rr in range(GPA_FIRST_ROW, GPA_LAST_ROW + 1):
+            for col in GRADE_COLUMN.values():
+                ws[f"{col}{rr}"].value = None
+                ws[f"{col}{rr}"].comment = None
+        rr, count = GPA_FIRST_ROW, 0
+        for row in rows:
+            if row.get("GPA Sheet") != which:
+                continue
+            grade = row["Grade"].strip().upper()
+            if grade not in GRADE_COLUMN:
+                msgs.append(f"{sheet_name}: skipped {row['Course Number & Course Name']} "
+                            f"(grade '{row['Grade']}' has no grade points)")
+                continue
+            try:
+                hrs = float(row["Credit Hours"])
+            except ValueError:
+                msgs.append(f"{sheet_name}: skipped {row['Course Number & Course Name']} (no credit hours)")
+                continue
+            hrs = int(hrs) if hrs.is_integer() else hrs
+            cell = ws[f"{GRADE_COLUMN[grade]}{rr}"]
+            label = f"{row['Course Number & Course Name']} - {row['Semester/Year']} ({grade}, {hrs} hrs)"
+            if cell.value:                                  # past row 33: add into the last row
+                cell.value = cell.value + hrs
+                cell.comment = Comment(cell.comment.text + "\n" + label, "transcript_to_csv")
+            else:
+                cell.value = hrs
+                cell.comment = Comment(label, "transcript_to_csv")
+            count += 1
+            if rr < GPA_LAST_ROW:
+                rr += 1
+            if count == GPA_LAST_ROW - GPA_FIRST_ROW + 2:
+                msgs.append(f"{sheet_name}: more than {GPA_LAST_ROW - GPA_FIRST_ROW + 1} courses - "
+                            f"extra courses were added into row {GPA_LAST_ROW}")
+
+    wb.calculation.fullCalcOnLoad = True            # Excel recalculates the GPA formulas on open
+    wb.save(out_path)
+    _restore_header_footer(template, out_path)
+    return msgs
 
 
 # ---------------------------------------------------------------------------
@@ -702,9 +1048,13 @@ def open_review(root, results, log=print):
     nb.pack(fill="both", expand=True)
     tabs = []      # each: dict(path, rows, tree, items{iid: row}, dirty)
     widths = {"Dept": 50, "Course Number & Course Name": 290, "Semester/Year": 100, "School": 165,
-              "Credit Hours": 55, "Grade": 95, "Comments": 100, "Source": 120}
-    headings = {"Course Number & Course Name": "Course", "Semester/Year": "Term", "Credit Hours": "Hrs"}
-    cols = FIELDS + ["Source"]
+              "Credit Hours": 55, "Grade": 95, "Comments": 100, "Source": 120,
+              "UIW Requirement": 230, "GPA Sheet": 90}
+    headings = {"Course Number & Course Name": "Course", "Semester/Year": "Term", "Credit Hours": "Hrs",
+                "UIW Requirement": "UIW Requirement (click)", "GPA Sheet": "GPA Sheet (click)"}
+    menu_cols = {"UIW Requirement": list(REQ_OPTIONS), "GPA Sheet": GPA_CHOICES}
+    cols = FIELDS + list(menu_cols) + ["Source"]
+    display = [c for c in cols if c not in ("Comments", "Source")] + ["Comments", "Source"]
     status = ttk.Label(left, text="")
 
     def src_label(row):
@@ -717,8 +1067,8 @@ def open_review(root, results, log=print):
         tab["items"] = {}
         for row in tab["rows"]:
             tags = ("missing",) if missing_fields(row) else ()
-            iid = tree.insert("", "end", values=[row.get(f, "") for f in FIELDS] + [src_label(row)],
-                              tags=tags)
+            iid = tree.insert("", "end", values=[row.get(f, "") for f in FIELDS + list(menu_cols)]
+                              + [src_label(row)], tags=tags)
             tab["items"][iid] = row
             if row is keep:
                 tree.selection_set(iid)
@@ -736,9 +1086,48 @@ def open_review(root, results, log=print):
         msg = f"{len(tab['rows'])} courses"
         if miss:
             msg += f"   |   {miss} rows highlighted yellow are missing information"
+        done = {r for row in tab["rows"] for r in REQ_OPTIONS.get(row.get("UIW Requirement", ""), [])}
+        msg += f"   |   UIW requirements filled: {len(done)} of {len(REQUIREMENTS)}"
         if tab["dirty"]:
             msg += "   |   unsaved changes"
         status.config(text=msg)
+
+    def auto_gpa_sheet(row):
+        if not is_graded(row.get("Grade", "")):
+            return "Not counted"
+        rws = REQ_OPTIONS.get(row.get("UIW Requirement", ""), [])
+        return "Science GPA" if any(REQUIREMENTS[r][1] for r in rws) else "GPA"
+
+    def set_value(tab, iid, field, value):
+        row = tab["items"][iid]
+        if row.get(field, "") == value:
+            return
+        row[field] = value
+        if field in ("UIW Requirement", "Grade"):          # keep GPA Sheet in step
+            row["GPA Sheet"] = auto_gpa_sheet(row)
+            tab["tree"].set(iid, "GPA Sheet", row["GPA Sheet"])
+        tab["dirty"] = True
+        tab["tree"].set(iid, field, value)
+        tab["tree"].item(iid, tags=("missing",) if missing_fields(row) else ())
+        update_status()
+
+    def choose(tab, iid, field):
+        tree = tab["tree"]
+        tree.see(iid)
+        tree.update_idletasks()
+        box = tree.bbox(iid, field)
+        menu = tk.Menu(win, tearoff=0)
+        cur = tab["items"][iid].get(field, "")
+        for opt in menu_cols[field]:
+            menu.add_radiobutton(label=opt or "(none)", value=opt,
+                                 variable=tk.StringVar(win, value=cur),
+                                 command=lambda o=opt: set_value(tab, iid, field, o))
+        x = tree.winfo_rootx() + (box[0] if box else 0)
+        y = tree.winfo_rooty() + (box[1] + box[3] if box else 0)
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
 
     editor = {"w": None}
 
@@ -746,10 +1135,12 @@ def open_review(root, results, log=print):
         end_edit(tab, save=True)
         tree = tab["tree"]
         if col >= len(FIELDS):
+            if col < len(cols) and cols[col] in menu_cols:
+                choose(tab, iid, cols[col])
             return                                         # Source column is not editable
         tree.see(iid)
         tree.update_idletasks()
-        box = tree.bbox(iid, f"#{col + 1}")
+        box = tree.bbox(iid, cols[col])
         if not box:
             return
         x, y, w, h = box
@@ -762,7 +1153,8 @@ def open_review(root, results, log=print):
 
         def tab_next(ev, step):
             end_edit(tab, save=True)
-            begin_edit(tab, iid, (col + step) % len(FIELDS))
+            order = [cols.index(c) for c in display if c in FIELDS]
+            begin_edit(tab, iid, order[(order.index(col) + step) % len(order)])
             return "break"
 
         e.bind("<Return>", lambda ev: end_edit(tab, save=True))
@@ -784,12 +1176,7 @@ def open_review(root, results, log=print):
             field = FIELDS[col]
             if field == "Grade":
                 value = value.upper()
-            row = tab["items"][iid]
-            if row.get(field, "") != value:
-                row[field] = value
-                tab["dirty"] = True
-                tab["tree"].set(iid, field, value)
-                tab["tree"].item(iid, tags=("missing",) if missing_fields(row) else ())
+            set_value(tab, iid, field, value)
         e.destroy()
         tab["tree"].focus_set()
         update_status()
@@ -798,6 +1185,7 @@ def open_review(root, results, log=print):
         sel = tab["tree"].selection()
         base = tab["items"][sel[0]] if sel else {}
         row = {f: "" for f in FIELDS}
+        row["UIW Requirement"], row["GPA Sheet"] = "", "Not counted"
         row["School"] = base.get("School", "")          # handy defaults from the selected row
         row["Semester/Year"] = base.get("Semester/Year", "")
         row["_src"] = (None, None, None)
@@ -865,6 +1253,58 @@ def open_review(root, results, log=print):
         status.config(text=f"Saved to {path}{note}")
         return True
 
+    def rematch(tab):
+        if not messagebox.askyesno("Auto-match", "Re-suggest the UIW Requirement and GPA Sheet for "
+                                   "every course? Your manual choices in those two columns will be "
+                                   "replaced.", parent=win):
+            return
+        suggest_requirements(tab["rows"])
+        tab["dirty"] = True
+        fill(tab)
+
+    def save_excel(tab):
+        end_edit(tab, save=True)
+        template = find_template()
+        if not template:
+            messagebox.showinfo("Excel template", f"Please locate the blank template "
+                                f"({TEMPLATE_NAME}). It will be remembered next time.", parent=win)
+            t = filedialog.askopenfilename(parent=win, title="Locate the BSN articulation template",
+                                           filetypes=[("Excel", "*.xlsx")])
+            if not t:
+                return
+            template = Path(t)
+            save_settings(template=str(template))
+        default = excel_path_for(tab["path"])
+        out = filedialog.asksaveasfilename(parent=win, title="Save filled Excel as",
+                                           defaultextension=".xlsx", initialdir=str(default.parent),
+                                           initialfile=default.name, filetypes=[("Excel", "*.xlsx")])
+        if not out:
+            return
+        if Path(out).resolve() == Path(template).resolve():
+            messagebox.showerror("Save Excel", "That is the blank template - choose another name.",
+                                 parent=win)
+            return
+        try:
+            msgs = write_excel(tab["rows"], template, out)
+        except PermissionError:
+            messagebox.showerror("Cannot save", f"{out}\n\nis open in Excel. Close it and save again.",
+                                 parent=win)
+            return
+        except Exception as e:
+            messagebox.showerror("Save Excel", f"Could not fill the template:\n{e}", parent=win)
+            return
+        log(f"Saved Excel to {out}")
+        for m in msgs:
+            log("  note: " + m)
+        text = f"Saved:\n{out}"
+        if msgs:
+            text += "\n\nNotes:\n- " + "\n- ".join(msgs)
+        if hasattr(os, "startfile"):
+            if messagebox.askyesno("Excel saved", text + "\n\nOpen it now?", parent=win):
+                os.startfile(out)
+        else:
+            messagebox.showinfo("Excel saved", text, parent=win)
+
     def save_all():
         for tab in tabs:
             if not save(tab, ask=False):
@@ -873,8 +1313,8 @@ def open_review(root, results, log=print):
     for out_path, rows in results:
         frame = ttk.Frame(nb)
         nb.add(frame, text=Path(out_path).name)
-        tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="extended",
-                            style="Review.Treeview")
+        tree = ttk.Treeview(frame, columns=cols, displaycolumns=display, show="headings",
+                            selectmode="extended", style="Review.Treeview")
         for c in cols:
             tree.heading(c, text=headings.get(c, c))
             tree.column(c, width=widths[c], minwidth=widths[c] if c != "Source" else 40,
@@ -901,7 +1341,7 @@ def open_review(root, results, log=print):
             if tree.identify_region(e.x, e.y) != "cell":
                 return
             iid = tree.identify_row(e.y)
-            col = int(tree.identify_column(e.x)[1:]) - 1
+            col = cols.index(display[int(tree.identify_column(e.x)[1:]) - 1])
             if iid:
                 begin_edit(tab, iid, col)
 
@@ -929,12 +1369,16 @@ def open_review(root, results, log=print):
     ttk.Button(btns, text="Add row", command=lambda: add_row(current())).pack(side="left", padx=4)
     ttk.Button(btns, text="Delete row(s)", command=lambda: delete_rows(current())).pack(side="left")
     ttk.Button(btns, text="Re-sort", command=lambda: resort(current())).pack(side="left", padx=4)
+    ttk.Button(btns, text="Auto-match requirements",
+               command=lambda: rematch(current())).pack(side="left")
+    ttk.Button(btns, text="Save Excel...", command=lambda: save_excel(current())).pack(side="right", padx=4)
     if len(tabs) > 1:
         ttk.Button(btns, text="Save ALL CSVs", command=save_all).pack(side="right", padx=4)
     ttk.Button(btns, text="Save CSV...", command=lambda: save(current())).pack(side="right")
     ttk.Label(left, foreground="gray",
               text="Click a row: shows it in the PDF.  Double-click a cell, or press Enter/F2: edit.  "
-                   "Tab: next cell.  Esc: cancel.  Ctrl+mouse wheel on the PDF: zoom.").pack(fill="x")
+                   "Tab: next cell.  Esc: cancel.\nDouble-click UIW Requirement / GPA Sheet to pick from a list.  "
+                   "Ctrl+mouse wheel on the PDF: zoom.", justify="left").pack(fill="x")
 
     def on_close():
         unsaved = [t for t in tabs if t["dirty"]]
@@ -1116,6 +1560,9 @@ def main():
     ap.add_argument("--columns", type=int, default=1, help="text columns per page (default 1)")
     ap.add_argument("--school", help="force this school name for every row")
     ap.add_argument("--ocr", action="store_true", help="force OCR (for scanned PDFs)")
+    ap.add_argument("--excel", nargs="?", const="auto", metavar="TEMPLATE",
+                    help="also fill the BSN articulation Excel template "
+                         f"(default: {TEMPLATE_NAME} next to this script)")
     ap.add_argument("--dump-text", action="store_true",
                     help="print the text extracted from the PDF (for troubleshooting)")
     args = ap.parse_args()
@@ -1134,7 +1581,14 @@ def main():
         return
 
     group = "pdf" if args.separate else args.group
-    run_jobs(make_jobs(pdfs, group, args.output), args.columns, args.school, args.ocr)
+    template = None
+    if args.excel:
+        template = find_template() if args.excel == "auto" else Path(args.excel)
+        if not template or not template.is_file():
+            sys.exit(f"Excel template not found. Put {TEMPLATE_NAME} next to this script "
+                     f"or pass its path: --excel \"C:\\path\\to\\template.xlsx\"")
+    run_jobs(make_jobs(pdfs, group, args.output), args.columns, args.school, args.ocr,
+             template=template)
 
 
 if __name__ == "__main__":

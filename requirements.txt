@@ -1,3 +1,4 @@
 pdfplumber>=0.10
+openpyxl>=3.1
 # Optional, for scanned PDFs (also install Tesseract OCR - see README):
 # pytesseract

@@ -7,3 +7,6 @@
 __pycache__/
 *.pyc
 .venv/
+
+# Local settings (remembered template location)
+transcript_settings.json
