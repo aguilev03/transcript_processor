@@ -39,6 +39,10 @@ This shows exactly what will go in the CSV. Check it and fix it here, then use t
   (term, school, hours, grade, …).
 - **Right:** the transcript page. Click any row and the line it came from is **highlighted in red**.
 - **Editing:** double-click a cell (or press Enter/F2) to type. Tab moves to the next cell, Esc cancels.
+- **School for a whole PDF:** type a School in one row, and every other row from the same PDF that had the
+  same old value (blank or wrong) changes too. The status bar says how many rows changed.
+- **Right-click a cell** and choose *Copy … to all other rows from <file>.pdf* to copy that cell's value
+  (e.g. a Term or Grade) to every row from the same PDF.
 - **Next missing info** jumps to the next yellow row and opens the empty cell for typing.
 - **Add row** / **Delete row(s)** / **Re-sort** (sorts by grade, then term).
 - With one CSV per folder or per PDF, each CSV gets its own tab. The buttons work on the tab you're looking at,

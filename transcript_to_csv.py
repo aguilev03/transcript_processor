@@ -1124,9 +1124,25 @@ def open_review(root, results, log=print):
         rws = REQ_OPTIONS.get(row.get("UIW Requirement", ""), [])
         return "Science GPA" if any(REQUIREMENTS[r][1] for r in rws) else "GPA"
 
-    def set_value(tab, iid, field, value):
+    # Typing one of these in a row also changes it in every other row from the same PDF
+    # that had the same old value (e.g. a blank or wrong School).
+    per_pdf_fields = ("School",)
+
+    def same_pdf_rows(tab, iid):
+        pdf = (tab["items"][iid].get("_src") or (None,))[0]
+        if not pdf:
+            return []
+        return [i for i in tab["tree"].get_children()
+                if i != iid and (tab["items"][i].get("_src") or (None,))[0] == pdf]
+
+    def flash(msg):
+        win.after(50, lambda: status.config(text=msg))     # after any pending status refresh
+        win.after(6000, update_status)
+
+    def set_value(tab, iid, field, value, spread=True):
         row = tab["items"][iid]
-        if row.get(field, "") == value:
+        old = row.get(field, "")
+        if old == value:
             return
         row[field] = value
         if field in ("UIW Requirement", "Grade"):          # keep GPA Sheet in step
@@ -1136,6 +1152,48 @@ def open_review(root, results, log=print):
         tab["tree"].set(iid, field, value)
         tab["tree"].item(iid, tags=row_tags(row, tab["tree"].index(iid) + 1))
         update_status()
+        if spread and field in per_pdf_fields:
+            others = [i for i in same_pdf_rows(tab, iid) if tab["items"][i].get(field, "") == old]
+            for i in others:
+                set_value(tab, i, field, value, spread=False)
+            if others:
+                pdf = Path(row["_src"][0]).name
+                flash(f"{field} also changed on {len(others)} other row(s) from {pdf}")
+
+    def copy_to_pdf(tab, iid, field):
+        value = tab["items"][iid].get(field, "")
+        others = same_pdf_rows(tab, iid)
+        for i in others:
+            set_value(tab, i, field, value, spread=False)
+        flash(f"{headings.get(field, field)} set to '{value}' on {len(others)} other row(s)")
+
+    def on_right_click(e, tab):
+        tree = tab["tree"]
+        iid = tree.identify_row(e.y)
+        if not iid or tree.identify_region(e.x, e.y) != "cell":
+            return
+        field = display[int(tree.identify_column(e.x)[1:]) - 1]
+        tree.selection_set(iid)
+        tree.focus(iid)
+        menu = tk.Menu(win, tearoff=0)
+        if field in FIELDS or field in menu_cols:
+            menu.add_command(label="Edit this cell",
+                             command=lambda: begin_edit(tab, iid, cols.index(field)))
+        others = same_pdf_rows(tab, iid)
+        if field in FIELDS + list(menu_cols) and field != "Course Number & Course Name":
+            value = tab["items"][iid].get(field, "")
+            pdf = Path(tab["items"][iid]["_src"][0]).name if others else ""
+            if others:
+                menu.add_command(
+                    label=f"Copy {headings.get(field, field)} '{value or '(blank)'}' to all "
+                          f"{len(others)} other rows from {pdf}",
+                    command=lambda: copy_to_pdf(tab, iid, field))
+            else:
+                menu.add_command(label="(no other rows from this PDF)", state="disabled")
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            menu.grab_release()
 
     def choose(tab, iid, field):
         tree = tab["tree"]
@@ -1388,6 +1446,8 @@ def open_review(root, results, log=print):
         tree.bind("<Return>", on_key_edit)
         tree.bind("<F2>", on_key_edit)
         tree.bind("<Delete>", lambda e, tab=tab: delete_rows(tab))
+        tree.bind("<Button-3>", lambda e, tab=tab: on_right_click(e, tab))     # right-click
+        tree.bind("<Button-2>", lambda e, tab=tab: on_right_click(e, tab))     # (Mac)
         fill(tab)
 
     nb.bind("<<NotebookTabChanged>>", lambda e: update_status())
@@ -1419,7 +1479,8 @@ def open_review(root, results, log=print):
         ttk.Button(savebar, text="Save ALL CSVs", command=save_all).pack(side="right")
     ttk.Label(left, foreground="gray",
               text="Click a row: shows it in the PDF.  Double-click a cell, or press Enter/F2: edit.  "
-                   "Tab: next cell.  Esc: cancel.\nDouble-click UIW Requirement / GPA Sheet to pick from a list.  "
+                   "Tab: next cell.  Esc: cancel.\nTyping a School fills it in for the whole PDF.  "
+                   "Right-click a cell to copy it to every row from the same PDF.\nDouble-click UIW Requirement / GPA Sheet to pick from a list.  "
                    "Ctrl+mouse wheel on the PDF: zoom.", justify="left").pack(fill="x")
 
     def on_close():
