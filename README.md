@@ -49,6 +49,15 @@ This shows exactly what will go in the CSV. Check it and fix it here, then use t
   Only that PDF's rows are replaced. Rows from other PDFs, and your edits to them, are kept.
   A School you typed for that PDF is kept too. Use this when courses look merged together, e.g. a title that contains a
   second course code.
+- **Duplicates (red rows):** the same course in the same term listed twice, e.g. the same transcript added twice
+  ("…SAC.pdf" and "…SAC_1.pdf"). The Issue column says which row it duplicates ("Duplicate of #5").
+  Click **Remove duplicates** to delete every red row and keep the first copy. You can also right-click a red row and choose
+  *Delete this duplicate row* or *Not a duplicate - keep both*. If red rows are still there when you save, you're asked
+  whether to remove them.
+- **T grades (grey rows):** a grade with a T in front (TA, TB+, …) is transfer credit. If the same course is also
+  listed without the T (same course number, or same title and hours), the T row is greyed out, marked
+  "Ignored (T) - see #N", and left out of the CSV and Excel. Right-click it and choose *Keep this T-grade row anyway* to keep it.
+  A T-grade course with no matching course is kept, with "Transfer grade TB" in Comments.
 - **Next missing info** jumps to the next yellow row and opens the empty cell for typing.
 - **Add row** / **Delete row(s)** / **Re-sort** (sorts by grade, then term).
 - With one CSV per folder or per PDF, each CSV gets its own tab. The buttons work on the tab you're looking at,

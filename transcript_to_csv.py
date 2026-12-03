@@ -203,7 +203,7 @@ def parse_course(line):
     tokens = rest.split()
 
     # Walk backwards over the trailing grade / number columns.
-    grade, nums, comments = None, [], []
+    grade, nums, comments, transfer = None, [], [], False
     i = len(tokens)
     while i > 0:
         tok = tokens[i - 1].strip("*#()[]")
@@ -214,7 +214,8 @@ def parse_course(line):
             grade = up
         elif re.fullmatch(r"T[ABCDP][+-]?", up) and grade is None:   # transfer grade, e.g. TA
             grade = up[1:]
-            comments.append("Transfer")
+            transfer = True
+            comments.append(f"Transfer grade {up}")
         elif up in ("R", "E", "RPT", "REPEAT", "X", "TR", "T", "*", ""):  # repeat/transfer flags
             label = {"R": "Repeated", "RPT": "Repeated", "REPEAT": "Repeated",
                      "E": "Excluded", "X": "Excluded", "TR": "Transfer", "T": "Transfer"}.get(up)
@@ -253,6 +254,7 @@ def parse_course(line):
         "credits": credits,
         "grade": grade,
         "comments": "; ".join(dict.fromkeys(comments)),
+        "transfer": transfer,
     }
 
 
@@ -447,12 +449,8 @@ FIELDS = ["Dept", "Course Number & Course Name", "Semester/Year", "School",
 
 
 def to_output(rows):
-    out, seen = [], set()
+    out = []
     for r in rows:
-        key = (r["code"], r["term"], r["school"], r["grade"])
-        if key in seen:
-            continue
-        seen.add(key)
         out.append({
             "Dept": DEPT_MAP.get(r["prefix"], r["prefix"]),
             "Course Number & Course Name": f"{r['code']} {r['title']}".strip(),
@@ -463,8 +461,82 @@ def to_output(rows):
             "Comments": r["comments"],
             # where the row came from (not written to the CSV; used by the preview window)
             "_src": (r.get("pdf"), r.get("page"), r.get("bbox")),
+            "_transfer": r.get("transfer", False),
         })
     return sort_rows(out)
+
+
+# ---------------------------------------------------------------------------
+# DUPLICATES AND T (TRANSFER) GRADES
+# ---------------------------------------------------------------------------
+
+def course_key(row):
+    """'BIOL 1406 Biology ...' -> 'BIOL1406'."""
+    parts = row["Course Number & Course Name"].split(None, 2)
+    return ("".join(parts[:2]) if len(parts) >= 2 else row["Course Number & Course Name"]).upper()
+
+
+def title_key(row):
+    parts = row["Course Number & Course Name"].split(None, 2)
+    return re.sub(r"[^a-z0-9]", "", parts[2].lower()) if len(parts) > 2 else ""
+
+
+def analyze_rows(rows):
+    """Set row['Issue'] / row['_ignored'] for every row (row numbers = position in the list).
+
+    - A course with a T grade (TA, TB+, ...) is ignored when the same course is also listed
+      without a T (same course number, or same title and hours).
+    - Two rows for the same course in the same term are duplicates; every copy after the first
+      is marked "Duplicate of row N".
+    Manual overrides: row['_include'] (keep a T row), row['_not_dup'] (not a duplicate).
+    """
+    for r in rows:
+        r["Issue"], r["_ignored"] = "", False
+    plain = [(n, r) for n, r in enumerate(rows, 1) if not r.get("_transfer")]
+    for n, r in enumerate(rows, 1):
+        if not r.get("_transfer"):
+            continue
+        if r.get("_include"):
+            r["Issue"] = "T grade - kept"
+            continue
+        ck, tk = course_key(r), title_key(r)
+        match = next((m for m, p in plain if course_key(p) == ck
+                      or (tk and title_key(p) == tk and p["Credit Hours"] == r["Credit Hours"])), None)
+        if match:
+            r["_ignored"] = True
+            r["Issue"] = f"Ignored (T) - see #{match}"
+    seen = {}
+    for n, r in enumerate(rows, 1):
+        if r["_ignored"] or r.get("_not_dup"):
+            continue
+        term = r["Semester/Year"].strip()
+        key = (course_key(r), term) if term else (course_key(r), r["Grade"].strip(), r["Credit Hours"])
+        if key in seen:
+            r["Issue"] = f"Duplicate of #{seen[key]}"
+        else:
+            seen[key] = n
+    return rows
+
+
+def is_duplicate(row):
+    return row.get("Issue", "").startswith("Duplicate")
+
+
+def active_rows(rows):
+    """Rows that belong in the CSV/Excel: not ignored and not duplicates."""
+    return [r for r in rows if not r.get("_ignored") and not is_duplicate(r)]
+
+
+def suggest_active(rows):
+    """Flag duplicates/T grades, then suggest UIW requirements using only the real courses."""
+    analyze_rows(rows)
+    act = active_rows(rows)
+    suggest_requirements(act)
+    keep = {id(r) for r in act}
+    for r in rows:
+        if id(r) not in keep:
+            r["UIW Requirement"], r["GPA Sheet"] = "", "Not counted"
+    return rows
 
 
 def sort_rows(rows):
@@ -523,7 +595,7 @@ def parse_jobs(jobs, columns=1, school=None, force_ocr=False, log=print):
         rows = []
         for pdf in group:
             rows += parse_pdf(pdf, columns, school, force_ocr, log)
-        results.append((out_path, suggest_requirements(to_output(rows))))
+        results.append((out_path, suggest_active(to_output(rows))))
     return results
 
 
@@ -534,7 +606,13 @@ def excel_path_for(csv_path):
 
 
 def run_jobs(jobs, columns=1, school=None, force_ocr=False, log=print, template=None):
-    for out_path, out_rows in parse_jobs(jobs, columns, school, force_ocr, log):
+    for out_path, all_rows in parse_jobs(jobs, columns, school, force_ocr, log):
+        out_rows = active_rows(all_rows)
+        dups = sum(1 for r in all_rows if is_duplicate(r))
+        ign = sum(1 for r in all_rows if r.get("_ignored"))
+        if dups or ign:
+            log(f"  left out {dups} duplicate row(s) and {ign} T-grade row(s) "
+                f"(same course listed without T)")
         if template:
             xl = excel_path_for(out_path)
             try:
@@ -1069,16 +1147,21 @@ def open_review(root, results, log=print, pdf_lists=None):
     nb.pack(fill="both", expand=True)
     tabs = []      # each: dict(path, rows, tree, items{iid: row}, dirty)
     widths = {"Dept": 50, "Course Number & Course Name": 290, "Semester/Year": 100, "School": 165,
-              "Credit Hours": 55, "Grade": 95, "Comments": 100, "Source": 120,
-              "UIW Requirement": 230, "GPA Sheet": 90}
+              "Credit Hours": 55, "Grade": 80, "Comments": 100, "Source": 120,
+              "UIW Requirement": 230, "GPA Sheet": 90, "Issue": 150}
     headings = {"Course Number & Course Name": "Course", "Semester/Year": "Term", "Credit Hours": "Hrs",
                 "UIW Requirement": "UIW Requirement (click)", "GPA Sheet": "GPA Sheet (click)"}
     menu_cols = {"UIW Requirement": list(REQ_OPTIONS), "GPA Sheet": GPA_CHOICES}
-    cols = FIELDS + list(menu_cols) + ["Source", "#"]
-    display = ["#"] + [c for c in cols if c not in ("Comments", "Source", "#")] + ["Comments", "Source"]
+    cols = FIELDS + list(menu_cols) + ["Source", "#", "Issue"]
+    display = ["#", "Dept", "Course Number & Course Name", "Semester/Year", "School", "Credit Hours",
+               "Grade", "Issue", "UIW Requirement", "GPA Sheet", "Comments", "Source"]
     widths["#"] = 36
 
     def row_tags(row, index):
+        if row.get("_ignored"):
+            return ("ignored",)
+        if is_duplicate(row):
+            return ("dup",)
         if missing_fields(row):
             return ("missing",)
         return ("odd",) if index % 2 else ("even",)
@@ -1092,9 +1175,10 @@ def open_review(root, results, log=print, pdf_lists=None):
         tree = tab["tree"]
         tree.delete(*tree.get_children())
         tab["items"] = {}
+        analyze_rows(tab["rows"])
         for n, row in enumerate(tab["rows"], 1):
             iid = tree.insert("", "end", values=[row.get(f, "") for f in FIELDS + list(menu_cols)]
-                              + [src_label(row), n], tags=row_tags(row, n))
+                              + [src_label(row), n, row.get("Issue", "")], tags=row_tags(row, n))
             tab["items"][iid] = row
             if row is keep:
                 tree.selection_set(iid)
@@ -1104,15 +1188,33 @@ def open_review(root, results, log=print, pdf_lists=None):
     def current():
         return tabs[nb.index(nb.select())] if tabs else None
 
+    def refresh_issues(tab):
+        """Re-check duplicates / T grades after an edit, without rebuilding the table."""
+        tree = tab["tree"]
+        kids = tree.get_children()
+        analyze_rows([tab["items"][i] for i in kids])
+        for n, iid in enumerate(kids, 1):
+            row = tab["items"][iid]
+            tree.set(iid, "Issue", row.get("Issue", ""))
+            tree.item(iid, tags=row_tags(row, n))
+        update_status()
+
     def update_status():
         tab = current()
         if not tab:
             return
-        miss = sum(1 for r in tab["rows"] if missing_fields(r))
-        msg = f"{len(tab['rows'])} courses"
+        act = active_rows(tab["rows"])
+        miss = sum(1 for r in act if missing_fields(r))
+        dups = sum(1 for r in tab["rows"] if is_duplicate(r))
+        ign = sum(1 for r in tab["rows"] if r.get("_ignored"))
+        msg = f"{len(act)} courses"
+        if dups:
+            msg += f"   |   {dups} DUPLICATE row(s) in red"
+        if ign:
+            msg += f"   |   {ign} T-grade row(s) ignored (grey)"
         if miss:
-            msg += f"   |   {miss} rows highlighted yellow are missing information"
-        done = {r for row in tab["rows"] for r in REQ_OPTIONS.get(row.get("UIW Requirement", ""), [])}
+            msg += f"   |   {miss} rows in yellow are missing information"
+        done = {r for row in act for r in REQ_OPTIONS.get(row.get("UIW Requirement", ""), [])}
         msg += f"   |   UIW requirements filled: {len(done)} of {len(REQUIREMENTS)}"
         if tab["dirty"]:
             msg += "   |   unsaved changes"
@@ -1150,8 +1252,7 @@ def open_review(root, results, log=print, pdf_lists=None):
             tab["tree"].set(iid, "GPA Sheet", row["GPA Sheet"])
         tab["dirty"] = True
         tab["tree"].set(iid, field, value)
-        tab["tree"].item(iid, tags=row_tags(row, tab["tree"].index(iid) + 1))
-        update_status()
+        refresh_issues(tab)
         if spread and field in per_pdf_fields:
             others = [i for i in same_pdf_rows(tab, iid) if tab["items"][i].get(field, "") == old]
             for i in others:
@@ -1190,7 +1291,29 @@ def open_review(root, results, log=print, pdf_lists=None):
                     command=lambda: copy_to_pdf(tab, iid, field))
             else:
                 menu.add_command(label="(no other rows from this PDF)", state="disabled")
-        pdf = (tab["items"][iid].get("_src") or (None,))[0]
+        row = tab["items"][iid]
+
+        def set_flag(key, val):
+            row[key] = val
+            if key in ("_include", "_not_dup") and val:
+                row["GPA Sheet"] = auto_gpa_sheet(row)
+                tab["tree"].set(iid, "GPA Sheet", row["GPA Sheet"])
+            tab["dirty"] = True
+            refresh_issues(tab)
+
+        if row.get("_ignored"):
+            menu.add_separator()
+            menu.add_command(label="Keep this T-grade row anyway",
+                             command=lambda: set_flag("_include", True))
+        elif row.get("_transfer") and row.get("_include"):
+            menu.add_separator()
+            menu.add_command(label="Ignore this T-grade row again",
+                             command=lambda: set_flag("_include", False))
+        if is_duplicate(row):
+            menu.add_separator()
+            menu.add_command(label="Delete this duplicate row", command=lambda: delete_rows(tab))
+            menu.add_command(label="Not a duplicate - keep both", command=lambda: set_flag("_not_dup", True))
+        pdf = (row.get("_src") or (None,))[0]
         if pdf:
             menu.add_separator()
             add_reread_items(menu, tab, pdf, prefix=f"Re-read {Path(pdf).name} ")
@@ -1262,7 +1385,7 @@ def open_review(root, results, log=print, pdf_lists=None):
             kept = [r for r in tab["rows"] if (r.get("_src") or (None,))[0] != pdf]
             # suggest requirements for the new rows only; leave the other rows as they are
             copies = [dict(r) for r in kept] + [dict(r) for r in new_rows]
-            suggest_requirements(copies)
+            suggest_active(copies)
             for r, c in zip(new_rows, copies[len(kept):]):
                 r.update({k: c[k] for k in ("UIW Requirement", "GPA Sheet", "Comments")})
             tab["rows"] = sort_rows(kept + new_rows)
@@ -1385,7 +1508,7 @@ def open_review(root, results, log=print, pdf_lists=None):
         start = kids.index(sel[0]) + 1 if sel else 0
         for iid in kids[start:] + kids[:start]:
             row = tab["items"][iid]
-            gaps = missing_fields(row)
+            gaps = missing_fields(row) if not row.get("_ignored") else []
             if gaps:
                 tree.selection_set(iid)
                 tree.see(iid)
@@ -1394,8 +1517,49 @@ def open_review(root, results, log=print, pdf_lists=None):
                 return
         messagebox.showinfo("All filled", "No rows are missing information.", parent=win)
 
+    def remove_duplicates(tab, confirm=True):
+        dups = [r for r in tab["rows"] if is_duplicate(r)]
+        if not dups:
+            if confirm:
+                messagebox.showinfo("Duplicates", "There are no duplicate rows.", parent=win)
+            return
+        if confirm and not messagebox.askyesno(
+                "Remove duplicates", f"Delete the {len(dups)} duplicate row(s) marked in red?\n"
+                "(The first copy of each course is kept.)", parent=win):
+            return
+        doomed = {id(r) for r in dups}
+        tab["rows"] = [r for r in tab["rows"] if id(r) not in doomed]
+        tab["dirty"] = True
+        fill(tab)
+        flash(f"Removed {len(dups)} duplicate row(s)")
+
+    def check_duplicates(tab):
+        """Before saving. Returns False if the user cancels."""
+        dups = sum(1 for r in tab["rows"] if is_duplicate(r))
+        if not dups:
+            return True
+        ans = messagebox.askyesnocancel(
+            "Duplicates", f"{dups} row(s) are marked as DUPLICATES (red).\n\n"
+            "Yes = remove them, then save\nNo = save them anyway\nCancel = go back and check",
+            parent=win)
+        if ans is None:
+            return False
+        if ans:
+            remove_duplicates(tab, confirm=False)
+        else:                                               # keep them: treat as not duplicates
+            for r in tab["rows"]:
+                if is_duplicate(r):
+                    r["_not_dup"] = True
+            fill(tab)
+        return True
+
+    def rows_to_write(tab):
+        return [r for r in tab["rows"] if not r.get("_ignored")]
+
     def save(tab, ask=True):
         end_edit(tab, save=True)
+        if not check_duplicates(tab):
+            return False
         path = tab["path"]
         if ask:
             chosen = filedialog.asksaveasfilename(parent=win, title="Save CSV as", defaultextension=".csv",
@@ -1405,9 +1569,10 @@ def open_review(root, results, log=print, pdf_lists=None):
                 return False
             path = tab["path"] = Path(chosen)
             nb.tab(tabs.index(tab), text=path.name)
-        miss = sum(1 for r in tab["rows"] if missing_fields(r))
+        out_rows = rows_to_write(tab)
+        miss = sum(1 for r in out_rows if missing_fields(r))
         try:
-            write_csv(tab["rows"], path)
+            write_csv(out_rows, path)
         except PermissionError:
             messagebox.showerror("Cannot save", f"{path}\n\nis open in another program (Excel?). "
                                                 f"Close it and save again.", parent=win)
@@ -1415,7 +1580,10 @@ def open_review(root, results, log=print, pdf_lists=None):
         tab["dirty"] = False
         update_status()
         note = f"  ({miss} rows still missing information)" if miss else ""
-        log(f"Saved {len(tab['rows'])} courses to {path}{note}")
+        ign = len(tab["rows"]) - len(out_rows)
+        if ign:
+            note += f"  ({ign} ignored T-grade row(s) left out)"
+        log(f"Saved {len(out_rows)} courses to {path}{note}")
         status.config(text=f"Saved to {path}{note}")
         return True
 
@@ -1424,12 +1592,14 @@ def open_review(root, results, log=print, pdf_lists=None):
                                    "every course? Your manual choices in those two columns will be "
                                    "replaced.", parent=win):
             return
-        suggest_requirements(tab["rows"])
+        suggest_active(tab["rows"])
         tab["dirty"] = True
         fill(tab)
 
     def save_excel(tab, out=None):
         end_edit(tab, save=True)
+        if not check_duplicates(tab):
+            return
         template = find_template()
         if not template:
             messagebox.showinfo("Excel template", f"Please locate the blank template "
@@ -1452,7 +1622,7 @@ def open_review(root, results, log=print, pdf_lists=None):
                                  parent=win)
             return
         try:
-            msgs = write_excel(tab["rows"], template, out)
+            msgs = write_excel(rows_to_write(tab), template, out)
         except PermissionError:
             messagebox.showerror("Cannot save", f"{out}\n\nis open in Excel. Close it and save again.",
                                  parent=win)
@@ -1490,6 +1660,8 @@ def open_review(root, results, log=print, pdf_lists=None):
         tree.tag_configure("even", background="white")
         tree.tag_configure("odd", background="#f2f6fb")
         tree.tag_configure("missing", background="#fff3b0")
+        tree.tag_configure("dup", background="#f6c5c5")
+        tree.tag_configure("ignored", background="#e9e9e9", foreground="#8c8c8c")
         ys = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         xs = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
         tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
@@ -1544,6 +1716,8 @@ def open_review(root, results, log=print, pdf_lists=None):
     ttk.Button(btns, text="Add row", command=lambda: add_row(current())).pack(side="left", padx=4)
     ttk.Button(btns, text="Delete row(s)", command=lambda: delete_rows(current())).pack(side="left")
     ttk.Button(btns, text="Re-sort", command=lambda: resort(current())).pack(side="left", padx=4)
+    ttk.Button(btns, text="Remove duplicates",
+               command=lambda: remove_duplicates(current())).pack(side="left", padx=(0, 4))
     ttk.Button(btns, text="Auto-match requirements",
                command=lambda: rematch(current())).pack(side="left")
 
@@ -1586,7 +1760,7 @@ def open_review(root, results, log=print, pdf_lists=None):
         ttk.Button(savebar, text="Save ALL CSVs", command=save_all).pack(side="right")
     ttk.Label(left, foreground="gray",
               text="Click a row: shows it in the PDF.  Double-click a cell, or press Enter/F2: edit.  "
-                   "Tab: next cell.  Esc: cancel.\nTyping a School fills it in for the whole PDF.  "
+                   "Tab: next cell.  Esc: cancel.\nRed = duplicate, grey = ignored T grade (right-click for options).  Typing a School fills it in for the whole PDF.  "
                    "Right-click a cell to copy it to every row from the same PDF, or to re-read that PDF "
                    "as 2 columns.\nDouble-click UIW Requirement / GPA Sheet to pick from a list.  "
                    "Ctrl+mouse wheel on the PDF: zoom.", justify="left").pack(fill="x")
