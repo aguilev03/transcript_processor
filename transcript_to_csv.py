@@ -984,11 +984,167 @@ def write_excel(rows, template, out_path):
 # WINDOWS (open when the script is run with no arguments)
 # ---------------------------------------------------------------------------
 
+class PdfViewer:
+    """Scrollable PDF page view with zoom / page buttons and an optional highlighted line."""
+
+    def __init__(self, parent, hint="", empty_text="", min_fit_zoom=1.2):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk = tk
+        self.view = {"pdf": None, "page": 1, "bbox": None, "zoom": 1.6, "pages": 1, "photo": None,
+                     "fit": True}
+        self.cache, self.sizes = {}, {}
+        self.empty_text = empty_text
+        self.min_fit_zoom = min_fit_zoom
+
+        self.title_lbl = ttk.Label(parent, text=hint)
+        self.title_lbl.pack(fill="x")
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", pady=(2, 0))
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True, pady=(4, 0))
+        c = self.canvas = tk.Canvas(frame, background="#808080", highlightthickness=0)
+        vs = ttk.Scrollbar(frame, orient="vertical", command=c.yview)
+        hs = ttk.Scrollbar(frame, orient="horizontal", command=c.xview)
+        c.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
+        c.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+        for txt, cmd in [("Zoom -", lambda: self.zoom(0.8)), ("Zoom +", lambda: self.zoom(1.25)),
+                         ("Fit width", self.fit), ("< Page", lambda: self.flip(-1)),
+                         ("Page >", lambda: self.flip(1)), ("Open PDF", self.open_pdf)]:
+            ttk.Button(bar, text=txt, command=cmd, width=len(txt)).pack(side="left", padx=1)
+
+        c.bind("<MouseWheel>", self._on_wheel)
+        c.bind("<Button-4>", lambda e: c.yview_scroll(-3, "units"))   # Linux
+        c.bind("<Button-5>", lambda e: c.yview_scroll(3, "units"))
+        self._resize = {"id": None, "w": 0}
+        c.bind("<Configure>", self._on_resize)
+        if hint:
+            c.create_text(20, 20, anchor="nw", fill="white", text=hint)
+
+    # -- page loading (cached) --
+    def _page_size(self, pdf, page):
+        if (pdf, page) not in self.sizes:
+            with pdfplumber.open(pdf) as doc:
+                pg = doc.pages[page - 1]
+                self.sizes[(pdf, page)] = (pg.width, pg.height, len(doc.pages))
+        return self.sizes[(pdf, page)]
+
+    def _page_image(self, pdf, page, res):
+        key = (pdf, page, res)
+        if key not in self.cache:
+            if len(self.cache) > 40:                      # keep memory in check
+                self.cache.clear()
+            with pdfplumber.open(pdf) as doc:
+                self.cache[key] = doc.pages[page - 1].to_image(resolution=res).original.convert("RGB")
+        return self.cache[key]
+
+    def render(self, scroll=True):
+        from PIL import Image, ImageDraw, ImageTk
+        v, c = self.view, self.canvas
+        c.delete("all")
+        if not v["pdf"]:
+            c.create_text(20, 20, anchor="nw", fill="white", text=self.empty_text)
+            self.title_lbl.config(text="")
+            return
+        try:
+            pw, _, v["pages"] = self._page_size(v["pdf"], v["page"])
+            if v["fit"]:                                   # fit page width to the panel
+                c.update_idletasks()
+                v["zoom"] = max(self.min_fit_zoom, min(4.0, (c.winfo_width() - 6) / pw))
+                if pw > 1500:                              # oversized scans: just fit
+                    v["zoom"] = max(0.3, (c.winfo_width() - 6) / pw)
+            res = int(72 * v["zoom"])
+            v["zoom"] = res / 72
+            img = self._page_image(v["pdf"], v["page"], res).copy()
+        except Exception as e:
+            c.create_text(20, 20, anchor="nw", fill="white", text=f"Cannot show PDF: {e}")
+            return
+        z, bb = v["zoom"], v["bbox"]
+        if bb:
+            overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            d = ImageDraw.Draw(overlay)
+            box = (bb[0] * z - 4, bb[1] * z - 3, bb[2] * z + 4, bb[3] * z + 3)
+            d.rectangle(box, fill=(255, 220, 0, 90), outline=(230, 0, 0, 255), width=3)
+            img = Image.alpha_composite(img.convert("RGBA"), overlay)
+        v["photo"] = ImageTk.PhotoImage(img)
+        c.create_image(0, 0, anchor="nw", image=v["photo"])
+        c.configure(scrollregion=(0, 0, img.width, img.height))
+        self.title_lbl.config(text=f"{Path(v['pdf']).name}   -   page {v['page']} of {v['pages']}")
+        if scroll and bb:
+            c.update_idletasks()
+            c.yview_moveto(max(0, (bb[1] * z - c.winfo_height() / 3) / img.height))
+            c.xview_moveto(max(0, (bb[0] * z - 20) / img.width))
+        elif scroll:
+            c.yview_moveto(0)
+            c.xview_moveto(0)
+
+    def show(self, pdf, page=1, bbox=None):
+        pdf = str(pdf) if pdf else None
+        if pdf != self.view["pdf"]:
+            self.view["fit"] = True                        # new PDF: start at fit-width
+        self.view.update(pdf=pdf, page=page or 1, bbox=bbox)
+        self.render()
+
+    def zoom(self, f):
+        self.view["zoom"] = max(0.3, min(4.0, self.view["zoom"] * f))
+        self.view["fit"] = False
+        self.render()
+
+    def fit(self):
+        self.view["fit"] = True
+        self.render()
+
+    def flip(self, step):
+        v = self.view
+        if v["pdf"]:
+            v["page"] = max(1, min(v["pages"], v["page"] + step))
+            v["bbox"] = None
+            self.render()
+
+    def open_pdf(self):
+        if self.view["pdf"] and hasattr(os, "startfile"):
+            os.startfile(self.view["pdf"])
+
+    def _on_wheel(self, e):
+        if e.state & 0x4:                                  # Ctrl + wheel = zoom
+            self.zoom(1.1 if e.delta > 0 else 0.9)
+        else:
+            self.canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
+
+    def _on_resize(self, e):                               # re-fit the page when the panel changes size
+        if abs(e.width - self._resize["w"]) < 20:
+            return
+        self._resize["w"] = e.width
+        if self._resize["id"]:
+            self.canvas.after_cancel(self._resize["id"])
+        if self.view["fit"] and self.view["pdf"]:
+            self._resize["id"] = self.canvas.after(250, self.render)
+
+
+UNOFFICIAL_RE = re.compile(r"\bun-?official\b", re.I)
+
+
+def pdf_flag(pdf):
+    """Quick look at a PDF for the file list: 'unofficial', 'scanned' or ''."""
+    try:
+        with pdfplumber.open(pdf) as doc:
+            text = " ".join((p.extract_text() or "") for p in doc.pages[:2])
+    except Exception:
+        return "unreadable"
+    if len(text.strip()) < 30:
+        return "scanned"
+    return "unofficial" if UNOFFICIAL_RE.search(text) else ""
+
+
 def open_review(root, results, log=print, pdf_lists=None):
     """Review window: editable table on the left, source PDF with the row highlighted on the right."""
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
-    from PIL import Image, ImageDraw, ImageTk
 
     win = tk.Toplevel(root)
     win.title("CSV preview - check and edit the courses, then Save CSV and/or Create Excel")
@@ -1015,132 +1171,13 @@ def open_review(root, results, log=print, pdf_lists=None):
     paned.add(right, minsize=300, stretch="always")
 
     # ---------------- PDF viewer ----------------
-    view = {"pdf": None, "page": 1, "bbox": None, "zoom": 1.6, "pages": 1, "photo": None,
-            "fit": True}
-    cache, sizes = {}, {}
-
-    title_lbl = ttk.Label(right, text="Click a course row to see where it came from")
-    title_lbl.pack(fill="x")
-    bar = ttk.Frame(right)
-    bar.pack(fill="x", pady=(2, 0))
-    canvas_frame = ttk.Frame(right)
-    canvas_frame.pack(fill="both", expand=True, pady=(4, 0))
-    canvas = tk.Canvas(canvas_frame, background="#808080", highlightthickness=0)
-    vs = ttk.Scrollbar(canvas_frame, orient="vertical", command=canvas.yview)
-    hs = ttk.Scrollbar(canvas_frame, orient="horizontal", command=canvas.xview)
-    canvas.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
-    canvas.grid(row=0, column=0, sticky="nsew")
-    vs.grid(row=0, column=1, sticky="ns")
-    hs.grid(row=1, column=0, sticky="ew")
-    canvas_frame.rowconfigure(0, weight=1)
-    canvas_frame.columnconfigure(0, weight=1)
-
-    def page_size(pdf, page):
-        if (pdf, page) not in sizes:
-            with pdfplumber.open(pdf) as doc:
-                view["pages"] = len(doc.pages)
-                pg = doc.pages[page - 1]
-                sizes[(pdf, page)] = (pg.width, pg.height, len(doc.pages))
-        return sizes[(pdf, page)]
-
-    def page_image(pdf, page, res):
-        key = (pdf, page, res)
-        if key not in cache:
-            with pdfplumber.open(pdf) as doc:
-                view["pages"] = len(doc.pages)
-                cache[key] = doc.pages[page - 1].to_image(resolution=res).original.convert("RGB")
-        return cache[key]
-
-    def render(scroll=True):
-        canvas.delete("all")
-        if not view["pdf"]:
-            canvas.create_text(20, 20, anchor="nw", fill="white",
-                               text="This row was added by hand - there is no source line.")
-            title_lbl.config(text="")
-            return
-        try:
-            pw, _, view["pages"] = page_size(view["pdf"], view["page"])
-            if view["fit"]:                                # fit page width to the panel
-                canvas.update_idletasks()
-                # never smaller than readable (1.2x); scroll sideways instead
-                view["zoom"] = max(1.2, min(4.0, (canvas.winfo_width() - 6) / pw))
-                if pw > 1500:                              # oversized scans: just fit
-                    view["zoom"] = max(0.3, (canvas.winfo_width() - 6) / pw)
-            res = int(72 * view["zoom"])
-            view["zoom"] = res / 72
-            img = page_image(view["pdf"], view["page"], res).copy()
-        except Exception as e:
-            canvas.create_text(20, 20, anchor="nw", fill="white", text=f"Cannot show PDF: {e}")
-            return
-        z = view["zoom"]
-        bb = view["bbox"]
-        if bb:
-            overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
-            d = ImageDraw.Draw(overlay)
-            box = (bb[0] * z - 4, bb[1] * z - 3, bb[2] * z + 4, bb[3] * z + 3)
-            d.rectangle(box, fill=(255, 220, 0, 90), outline=(230, 0, 0, 255), width=3)
-            img = Image.alpha_composite(img.convert("RGBA"), overlay)
-        view["photo"] = ImageTk.PhotoImage(img)
-        canvas.create_image(0, 0, anchor="nw", image=view["photo"])
-        canvas.configure(scrollregion=(0, 0, img.width, img.height))
-        title_lbl.config(text=f"{Path(view['pdf']).name}   -   page {view['page']} of {view['pages']}")
-        if scroll and bb:
-            canvas.update_idletasks()
-            ch = canvas.winfo_height()
-            canvas.yview_moveto(max(0, (bb[1] * z - ch / 3) / img.height))
-            canvas.xview_moveto(max(0, (bb[0] * z - 20) / img.width))
+    pv = PdfViewer(right, hint="Click a course row to see where it came from",
+                   empty_text="This row was added by hand - there is no source line.")
+    view = pv.view
 
     def show_source(row):
         pdf, page, bbox = row.get("_src") or (None, None, None)
-        if pdf != view["pdf"]:
-            view["fit"] = True                             # new PDF: start at fit-width
-        view.update(pdf=pdf, page=page or 1, bbox=bbox)
-        render()
-
-    def zoom(f):
-        view["zoom"] = max(0.3, min(4.0, view["zoom"] * f))
-        view["fit"] = False
-        render()
-
-    def fit():
-        view["fit"] = True
-        render()
-
-    def flip(step):
-        if view["pdf"]:
-            view["page"] = max(1, min(view["pages"], view["page"] + step))
-            view["bbox"] = None
-            render()
-
-    def open_pdf():
-        if view["pdf"] and hasattr(os, "startfile"):
-            os.startfile(view["pdf"])
-
-    for txt, cmd in [("Zoom -", lambda: zoom(0.8)), ("Zoom +", lambda: zoom(1.25)),
-                     ("Fit width", fit), ("< Page", lambda: flip(-1)), ("Page >", lambda: flip(1)),
-                     ("Open PDF", open_pdf)]:
-        ttk.Button(bar, text=txt, command=cmd, width=len(txt)).pack(side="left", padx=1)
-
-    def on_wheel(e):
-        if e.state & 0x4:                                  # Ctrl + wheel = zoom
-            zoom(1.1 if e.delta > 0 else 0.9)
-        else:
-            canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
-    canvas.bind("<MouseWheel>", on_wheel)
-
-    resize_job = {"id": None, "w": 0}
-
-    def on_resize(e):                                       # re-fit the page when the panel changes size
-        if abs(e.width - resize_job["w"]) < 20:
-            return
-        resize_job["w"] = e.width
-        if resize_job["id"]:
-            canvas.after_cancel(resize_job["id"])
-        if view["fit"] and view["pdf"]:
-            resize_job["id"] = canvas.after(250, render)
-    canvas.bind("<Configure>", on_resize)
-    canvas.bind("<Button-4>", lambda e: canvas.yview_scroll(-3, "units"))   # Linux
-    canvas.bind("<Button-5>", lambda e: canvas.yview_scroll(3, "units"))
+        pv.show(pdf, page or 1, bbox)
 
     # ---------------- tables (one tab per CSV) ----------------
     nb = ttk.Notebook(left)
@@ -1802,20 +1839,65 @@ def run_gui(initial=None):
 
     root = tk.Tk()
     root.title("Transcript PDF to CSV  (offline)")
-    root.geometry("780x580")
+    root.geometry("1400x780")
     pdfs = []
+    flags = {}                        # Path -> "unofficial" / "scanned" / "unreadable" / "" / None(checking)
 
-    frm = ttk.Frame(root, padding=10)
-    frm.pack(fill="both", expand=True)
+    paned = tk.PanedWindow(root, orient="horizontal", sashwidth=8, sashrelief="raised",
+                           background="#a0a0a0")
+    paned.pack(fill="both", expand=True)
+    frm = ttk.Frame(paned, padding=10)
+    viewer_frame = ttk.Frame(paned, padding=6)
+    paned.add(frm, minsize=560, stretch="always")
+    paned.add(viewer_frame, minsize=300, stretch="always")
+    pv = PdfViewer(viewer_frame, hint="Click a PDF in the list to preview it here.", min_fit_zoom=0.3)
 
-    ttk.Label(frm, text="Transcript PDFs:").grid(row=0, column=0, sticky="w")
-    lb = tk.Listbox(frm, selectmode="extended", height=10)
-    lb.grid(row=1, column=0, columnspan=4, sticky="nsew")
+    ttk.Label(frm, text="Transcript PDFs (click one to preview it; red = says UNOFFICIAL):").grid(
+        row=0, column=0, columnspan=4, sticky="w")
+    list_frame = ttk.Frame(frm)
+    list_frame.grid(row=1, column=0, columnspan=4, sticky="nsew")
+    lb = tk.Listbox(list_frame, selectmode="extended", height=10, activestyle="none",
+                    exportselection=False, selectbackground="#9cc8f0", selectforeground="black")
+    lb_scroll = ttk.Scrollbar(list_frame, orient="vertical", command=lb.yview)
+    lb.configure(yscrollcommand=lb_scroll.set)
+    lb.pack(side="left", fill="both", expand=True)
+    lb_scroll.pack(side="right", fill="y")
 
-    def refresh():
+    LABELS = {"unofficial": "UNOFFICIAL?  ", "scanned": "[scanned]  ", "unreadable": "[can't open]  ",
+              None: "[checking...]  ", "": ""}
+    COLORS = {"unofficial": ("#c00000", "#fde2e2"), "scanned": ("#7a5a00", "#fff6d6"),
+              "unreadable": ("#c00000", "#fde2e2")}
+
+    def refresh(keep=()):
         lb.delete(0, "end")
-        for p in pdfs:
-            lb.insert("end", str(p))
+        for i, p in enumerate(pdfs):
+            flag = flags.get(p)
+            lb.insert("end", f"{LABELS.get(flag, '')}{p.name}      ({p.parent})")
+            if flag in COLORS:
+                lb.itemconfig(i, foreground=COLORS[flag][0], background=COLORS[flag][1])
+            if p in keep:
+                lb.selection_set(i)
+        n_unoff = sum(1 for p in pdfs if flags.get(p) == "unofficial")
+        unoff_btn.config(text=f"Remove UNOFFICIAL ({n_unoff})")
+        unoff_btn.state(["!disabled"] if n_unoff else ["disabled"])
+
+    def check_flags(new):
+        """Look inside newly added PDFs (in the background) for the word 'unofficial'."""
+        for p in new:
+            flags.setdefault(p, None)
+
+        def work():
+            for p in new:
+                if flags.get(p) is None:
+                    flags[p] = pdf_flag(p)
+            root.after(0, lambda: refresh(keep=[pdfs[i] for i in lb.curselection() if i < len(pdfs)]))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_pick(e=None):
+        sel = lb.curselection()
+        if sel and sel[-1] < len(pdfs):
+            pv.show(pdfs[sel[-1]])
+    lb.bind("<<ListboxSelect>>", on_pick)
 
     last_dir = {"d": None}
 
@@ -1823,32 +1905,56 @@ def run_gui(initial=None):
         files = filedialog.askopenfilenames(title="Add transcript PDFs (Ctrl+click to pick several)",
                                             initialdir=last_dir["d"],
                                             filetypes=[("PDF files", "*.pdf")])
+        new = []
         for f in files:
             p = Path(f)
             if p not in pdfs:
                 pdfs.append(p)
+                new.append(p)
         if files:
             last_dir["d"] = str(Path(files[0]).parent)
         refresh()
+        check_flags(new)
 
     def add_folder():
         d = filedialog.askdirectory(title="Add every PDF in a folder (and its subfolders)",
                                     initialdir=last_dir["d"])
         if d:
             last_dir["d"] = d
-            for p in collect_pdfs([d], recursive=True):
-                if p not in pdfs:
-                    pdfs.append(p)
+            new = [p for p in collect_pdfs([d], recursive=True) if p not in pdfs]
+            pdfs.extend(new)
             refresh()
+            check_flags(new)
 
-    def remove_sel():
-        for i in reversed(lb.curselection()):
+    def remove_sel(e=None):
+        sel = lb.curselection()
+        if not sel:
+            return
+        for i in reversed(sel):
             pdfs.pop(i)
         refresh()
+        if pdfs:                                   # select the next file so you can keep going
+            nxt = min(sel[0], len(pdfs) - 1)
+            lb.selection_set(nxt)
+            lb.see(nxt)
+            on_pick()
+        else:
+            pv.show(None)
+    lb.bind("<Delete>", remove_sel)
+
+    def remove_unofficial():
+        bad = [p for p in pdfs if flags.get(p) == "unofficial"]
+        if bad and messagebox.askyesno(
+                "Remove unofficial", f"Remove these {len(bad)} PDF(s) from the list?\n\n"
+                + "\n".join(p.name for p in bad[:15]) + ("\n..." if len(bad) > 15 else "")):
+            pdfs[:] = [p for p in pdfs if p not in bad]
+            refresh()
+            pv.show(None)
 
     def clear():
         pdfs.clear()
         refresh()
+        pv.show(None)
 
     btns = ttk.Frame(frm)
     btns.grid(row=2, column=0, columnspan=4, sticky="w", pady=4)
@@ -1856,6 +1962,8 @@ def run_gui(initial=None):
     ttk.Button(btns, text="Add folder...", command=add_folder).pack(side="left", padx=4)
     ttk.Button(btns, text="Remove selected", command=remove_sel).pack(side="left")
     ttk.Button(btns, text="Clear list", command=clear).pack(side="left", padx=4)
+    unoff_btn = ttk.Button(btns, text="Remove UNOFFICIAL (0)", command=remove_unofficial)
+    unoff_btn.pack(side="left")
 
     group = tk.StringVar(value="all")
     opts = ttk.LabelFrame(frm, text="Output", padding=6)
@@ -1932,10 +2040,18 @@ def run_gui(initial=None):
     ocr_ok = "OCR available" if find_tesseract() else "OCR not installed"
     ttk.Label(act, text=ocr_ok, foreground="gray").pack(side="right")
 
-    for p in collect_pdfs(initial or [], recursive=True):     # files dropped on the launcher
-        if p not in pdfs:
-            pdfs.append(p)
+    new = [p for p in collect_pdfs(initial or [], recursive=True) if p not in pdfs]   # dropped files
+    pdfs.extend(new)
     refresh()
+    check_flags(new)
+
+    def place_sash(tries=0):
+        w = root.winfo_width()
+        if w < 600 and tries < 30:
+            root.after(100, place_sash, tries + 1)
+            return
+        paned.sash_place(0, max(560, int(w * 0.5)), 1)
+    root.after(200, place_sash)
 
     root.mainloop()
 

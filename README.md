@@ -21,6 +21,12 @@ You can also drag PDF files onto the .bat file (or the shortcut) to open the win
 
 1. **Add PDFs...** opens a file picker. Press it as many times as you like, from any folder.
    Ctrl+click picks several files at once. **Add folder...** adds every PDF in a folder and its subfolders.
+   **Click a PDF in the list to preview it** on the right. Use < Page / Page > to look through it.
+   Remove anything you don't want with **Remove selected** or the **Delete** key. The next file is then selected
+   automatically, so you can go through the list quickly.
+   - PDFs whose text says **"unofficial"** are labelled **UNOFFICIAL?** in red. **Remove UNOFFICIAL (n)** removes
+     all of them at once. Always check with the preview: a transcript can mention the word without being unofficial.
+   - **[scanned]** (yellow) means the PDF is a picture with no text. It can only be checked by eye, and it needs OCR to be read.
 2. Choose an output option:
    - **Combine ALL listed PDFs into one CSV**: one student who has several transcripts (e.g. NVC + St. Mary's).
    - **One CSV per folder**: many students at once, if each student has their own folder
