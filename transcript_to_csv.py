@@ -6,11 +6,13 @@ Runs 100% locally. No internet, no AI service; nothing leaves your computer.
 
 Usage
 -----
-  py transcript_to_csv.py                         # opens a window: add PDFs, click Convert
-  py transcript_to_csv.py a.pdf b.pdf -o out.csv  # combine PDFs into one CSV
-  py transcript_to_csv.py "C:\\Articulations" --group folder   # one CSV per student folder
+  Double-click "Transcript Tool.bat" (or drag PDFs onto it). Everything else is buttons:
+  add PDFs -> "Convert and preview" -> check/edit -> "Save CSV" / "Create Excel".
+
+  Optional batch mode (no window), for advanced use:
+  py transcript_to_csv.py a.pdf b.pdf -o out.csv [--excel]
+  py transcript_to_csv.py "C:\\Articulations" -r --group folder
   py transcript_to_csv.py a.pdf --dump-text       # show the text the program reads
-  py transcript_to_csv.py a.pdf --ocr             # force OCR (scanned transcripts)
 
 Requires:  pip install pdfplumber openpyxl
 Optional for scanned PDFs:  pip install pytesseract  + install Tesseract OCR (see README)
@@ -508,8 +510,9 @@ def make_jobs(pdfs, group, output=None):
         by_dir = {}
         for p in pdfs:
             by_dir.setdefault(p.parent, []).append(p)
-        return [(d / f"{d.name} - courses.csv", files) for d, files in by_dir.items()]
-    out = Path(output) if output else pdfs[0].parent / f"{pdfs[0].parent.name} - courses.csv"
+        return [(d / f"{d.resolve().name or d.name} - courses.csv", files) for d, files in by_dir.items()]
+    folder = pdfs[0].parent.resolve().name or pdfs[0].stem
+    out = Path(output) if output else pdfs[0].parent / f"{folder} - courses.csv"
     return [(out, pdfs)]
 
 
@@ -910,7 +913,7 @@ def open_review(root, results, log=print):
     from PIL import Image, ImageDraw, ImageTk
 
     win = tk.Toplevel(root)
-    win.title("Review courses - click a row to see it in the PDF, double-click a cell to edit")
+    win.title("CSV preview - check and edit the courses, then Save CSV and/or Create Excel")
     win.geometry("1500x850")
     try:
         win.state("zoomed")              # maximized on Windows
@@ -1262,7 +1265,7 @@ def open_review(root, results, log=print):
         tab["dirty"] = True
         fill(tab)
 
-    def save_excel(tab):
+    def save_excel(tab, out=None):
         end_edit(tab, save=True)
         template = find_template()
         if not template:
@@ -1274,10 +1277,11 @@ def open_review(root, results, log=print):
                 return
             template = Path(t)
             save_settings(template=str(template))
-        default = excel_path_for(tab["path"])
-        out = filedialog.asksaveasfilename(parent=win, title="Save filled Excel as",
-                                           defaultextension=".xlsx", initialdir=str(default.parent),
-                                           initialfile=default.name, filetypes=[("Excel", "*.xlsx")])
+        if out is None:
+            default = excel_path_for(tab["path"])
+            out = filedialog.asksaveasfilename(parent=win, title="Create Excel - save as",
+                                               defaultextension=".xlsx", initialdir=str(default.parent),
+                                               initialfile=default.name, filetypes=[("Excel", "*.xlsx")])
         if not out:
             return
         if Path(out).resolve() == Path(template).resolve():
@@ -1371,10 +1375,22 @@ def open_review(root, results, log=print):
     ttk.Button(btns, text="Re-sort", command=lambda: resort(current())).pack(side="left", padx=4)
     ttk.Button(btns, text="Auto-match requirements",
                command=lambda: rematch(current())).pack(side="left")
-    ttk.Button(btns, text="Save Excel...", command=lambda: save_excel(current())).pack(side="right", padx=4)
+
+    def save_both(tab):
+        if save(tab):                                      # asks where to save the CSV
+            save_excel(tab, out=str(excel_path_for(tab["path"])))
+
+    style.configure("Big.TButton", font=("Segoe UI", 11, "bold"), padding=(14, 6))
+    savebar = ttk.LabelFrame(left, text="When the preview looks right", padding=6)
+    savebar.pack(fill="x", pady=(2, 4))
+    ttk.Button(savebar, text="Save CSV", style="Big.TButton",
+               command=lambda: save(current())).pack(side="left")
+    ttk.Button(savebar, text="Create Excel", style="Big.TButton",
+               command=lambda: save_excel(current())).pack(side="left", padx=8)
+    ttk.Button(savebar, text="Save CSV + Create Excel", style="Big.TButton",
+               command=lambda: save_both(current())).pack(side="left")
     if len(tabs) > 1:
-        ttk.Button(btns, text="Save ALL CSVs", command=save_all).pack(side="right", padx=4)
-    ttk.Button(btns, text="Save CSV...", command=lambda: save(current())).pack(side="right")
+        ttk.Button(savebar, text="Save ALL CSVs", command=save_all).pack(side="right")
     ttk.Label(left, foreground="gray",
               text="Click a row: shows it in the PDF.  Double-click a cell, or press Enter/F2: edit.  "
                    "Tab: next cell.  Esc: cancel.\nDouble-click UIW Requirement / GPA Sheet to pick from a list.  "
@@ -1404,7 +1420,7 @@ def open_review(root, results, log=print):
     return win
 
 
-def run_gui():
+def run_gui(initial=None):
     import threading
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -1494,8 +1510,6 @@ def run_gui():
     def log(msg):
         root.after(0, lambda: (logbox.insert("end", msg + "\n"), logbox.see("end")))
 
-    preview = tk.BooleanVar(value=True)
-
     def convert():
         if not pdfs:
             messagebox.showwarning("No PDFs", "Add at least one transcript PDF first.")
@@ -1507,13 +1521,9 @@ def run_gui():
 
         def work():
             try:
-                if preview.get():
-                    results = parse_jobs(jobs, cols, school, ocr_var.get(), log)
-                    log("Opening the review window...")
-                    root.after(0, lambda: open_review(root, results, log))
-                else:
-                    run_jobs(jobs, cols, school, ocr_var.get(), log)
-                    log("Done.")
+                results = parse_jobs(jobs, cols, school, ocr_var.get(), log)
+                log("Opening the preview...")
+                root.after(0, lambda: open_review(root, results, log))
             except Exception as e:
                 log(f"ERROR: {e}")
             root.after(0, lambda: conv_btn.state(["!disabled"]))
@@ -1538,13 +1548,18 @@ def run_gui():
 
     act = ttk.Frame(frm)
     act.grid(row=5, column=0, columnspan=4, sticky="ew", pady=4)
-    conv_btn = ttk.Button(act, text="Convert", command=convert)
+    ttk.Style(root).configure("Big.TButton", font=("Segoe UI", 11, "bold"), padding=(14, 6))
+    conv_btn = ttk.Button(act, text="Convert and preview", style="Big.TButton", command=convert)
     conv_btn.pack(side="left")
-    ttk.Checkbutton(act, text="Review before saving", variable=preview).pack(side="left", padx=6)
     ttk.Button(act, text="Save extracted text (troubleshoot selected PDF)",
                command=save_text).pack(side="left", padx=6)
     ocr_ok = "OCR available" if find_tesseract() else "OCR not installed"
     ttk.Label(act, text=ocr_ok, foreground="gray").pack(side="right")
+
+    for p in collect_pdfs(initial or [], recursive=True):     # files dropped on the launcher
+        if p not in pdfs:
+            pdfs.append(p)
+    refresh()
 
     root.mainloop()
 
@@ -1565,10 +1580,15 @@ def main():
                          f"(default: {TEMPLATE_NAME} next to this script)")
     ap.add_argument("--dump-text", action="store_true",
                     help="print the text extracted from the PDF (for troubleshooting)")
+    ap.add_argument("--batch", action="store_true",
+                    help="no window: write the CSV straight away")
     args = ap.parse_args()
 
-    if not args.inputs:
-        run_gui()
+    # Without batch options, always open the window (any PDFs given are pre-loaded).
+    batch = (args.batch or args.output or args.excel or args.dump_text or args.separate
+             or args.group != "all")
+    if not batch:
+        run_gui(args.inputs)
         return
 
     pdfs = collect_pdfs(args.inputs, args.recursive)
