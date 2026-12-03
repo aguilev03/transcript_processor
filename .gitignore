@@ -1,0 +1,9 @@
+# Never commit student data
+*.pdf
+*.PDF
+*.csv
+*.xlsx
+
+__pycache__/
+*.pyc
+.venv/
