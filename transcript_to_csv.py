@@ -921,14 +921,20 @@ def open_review(root, results, log=print):
         pass
 
     style = ttk.Style(win)
-    style.configure("Review.Treeview", rowheight=24)
+    style.configure("Review.Treeview", rowheight=24, background="white", fieldbackground="white",
+                    bordercolor="#c0c0c0", borderwidth=1)
+    style.configure("Review.Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#e8e8e8",
+                    relief="raised")
+    style.map("Review.Treeview", background=[("selected", "#cce4f7")], foreground=[("selected", "black")])
 
-    paned = ttk.PanedWindow(win, orient="horizontal")
+    # tk.PanedWindow (not ttk) so each side has a minimum width and can never collapse to nothing
+    paned = tk.PanedWindow(win, orient="horizontal", sashwidth=8, sashrelief="raised",
+                           background="#a0a0a0")
     paned.pack(fill="both", expand=True)
     left = ttk.Frame(paned, padding=4)
     right = ttk.Frame(paned, padding=4)
-    paned.add(left, weight=1)
-    paned.add(right, weight=1)
+    paned.add(left, minsize=450, stretch="always")
+    paned.add(right, minsize=300, stretch="always")
 
     # ---------------- PDF viewer ----------------
     view = {"pdf": None, "page": 1, "bbox": None, "zoom": 1.6, "pages": 1, "photo": None,
@@ -1043,6 +1049,18 @@ def open_review(root, results, log=print):
         else:
             canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
     canvas.bind("<MouseWheel>", on_wheel)
+
+    resize_job = {"id": None, "w": 0}
+
+    def on_resize(e):                                       # re-fit the page when the panel changes size
+        if abs(e.width - resize_job["w"]) < 20:
+            return
+        resize_job["w"] = e.width
+        if resize_job["id"]:
+            canvas.after_cancel(resize_job["id"])
+        if view["fit"] and view["pdf"]:
+            resize_job["id"] = canvas.after(250, render)
+    canvas.bind("<Configure>", on_resize)
     canvas.bind("<Button-4>", lambda e: canvas.yview_scroll(-3, "units"))   # Linux
     canvas.bind("<Button-5>", lambda e: canvas.yview_scroll(3, "units"))
 
@@ -1056,8 +1074,14 @@ def open_review(root, results, log=print):
     headings = {"Course Number & Course Name": "Course", "Semester/Year": "Term", "Credit Hours": "Hrs",
                 "UIW Requirement": "UIW Requirement (click)", "GPA Sheet": "GPA Sheet (click)"}
     menu_cols = {"UIW Requirement": list(REQ_OPTIONS), "GPA Sheet": GPA_CHOICES}
-    cols = FIELDS + list(menu_cols) + ["Source"]
-    display = [c for c in cols if c not in ("Comments", "Source")] + ["Comments", "Source"]
+    cols = FIELDS + list(menu_cols) + ["Source", "#"]
+    display = ["#"] + [c for c in cols if c not in ("Comments", "Source", "#")] + ["Comments", "Source"]
+    widths["#"] = 36
+
+    def row_tags(row, index):
+        if missing_fields(row):
+            return ("missing",)
+        return ("odd",) if index % 2 else ("even",)
     status = ttk.Label(left, text="")
 
     def src_label(row):
@@ -1068,10 +1092,9 @@ def open_review(root, results, log=print):
         tree = tab["tree"]
         tree.delete(*tree.get_children())
         tab["items"] = {}
-        for row in tab["rows"]:
-            tags = ("missing",) if missing_fields(row) else ()
+        for n, row in enumerate(tab["rows"], 1):
             iid = tree.insert("", "end", values=[row.get(f, "") for f in FIELDS + list(menu_cols)]
-                              + [src_label(row)], tags=tags)
+                              + [src_label(row), n], tags=row_tags(row, n))
             tab["items"][iid] = row
             if row is keep:
                 tree.selection_set(iid)
@@ -1111,7 +1134,7 @@ def open_review(root, results, log=print):
             tab["tree"].set(iid, "GPA Sheet", row["GPA Sheet"])
         tab["dirty"] = True
         tab["tree"].set(iid, field, value)
-        tab["tree"].item(iid, tags=("missing",) if missing_fields(row) else ())
+        tab["tree"].item(iid, tags=row_tags(row, tab["tree"].index(iid) + 1))
         update_status()
 
     def choose(tab, iid, field):
@@ -1322,7 +1345,10 @@ def open_review(root, results, log=print):
         for c in cols:
             tree.heading(c, text=headings.get(c, c))
             tree.column(c, width=widths[c], minwidth=widths[c] if c != "Source" else 40,
-                        stretch=(c == "Course Number & Course Name"))
+                        stretch=(c == "Course Number & Course Name"),
+                        anchor="center" if c in ("#", "Credit Hours", "Grade") else "w")
+        tree.tag_configure("even", background="white")
+        tree.tag_configure("odd", background="#f2f6fb")
         tree.tag_configure("missing", background="#fff3b0")
         ys = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         xs = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
@@ -1408,8 +1434,14 @@ def open_review(root, results, log=print):
                 return
         win.destroy()
     win.protocol("WM_DELETE_WINDOW", on_close)
-    win.update_idletasks()
-    paned.sashpos(0, int(win.winfo_width() * 0.55))        # table 55% / PDF 45%
+    def place_sash(tries=0):
+        # wait until Windows has given the (maximized) window its real size
+        w = win.winfo_width()
+        if w < 600 and tries < 30:
+            win.after(100, place_sash, tries + 1)
+            return
+        paned.sash_place(0, max(450, int(w * 0.58)), 1)   # table 58% / PDF 42%
+    win.after(200, place_sash)
 
     first = tabs[0] if tabs else None
     if first and first["tree"].get_children():
