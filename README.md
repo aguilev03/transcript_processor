@@ -43,6 +43,12 @@ This shows exactly what will go in the CSV. Check it and fix it here, then use t
   same old value (blank or wrong) changes too. The status bar says how many rows changed.
 - **Right-click a cell** and choose *Copy … to all other rows from <file>.pdf* to copy that cell's value
   (e.g. a Term or Grade) to every row from the same PDF.
+- **Re-read a PDF as 2 columns (or with OCR)** without starting over: click **Re-read a PDF ▾** and pick the
+  PDF (the one on screen is listed first), or right-click any row from that PDF. Choose
+  *as 2 columns (side-by-side pages)*, *as 1 column*, *with OCR* or *with OCR, 2 columns*.
+  Only that PDF's rows are replaced. Rows from other PDFs, and your edits to them, are kept.
+  A School you typed for that PDF is kept too. Use this when courses look merged together, e.g. a title that contains a
+  second course code.
 - **Next missing info** jumps to the next yellow row and opens the empty cell for typing.
 - **Add row** / **Delete row(s)** / **Re-sort** (sorts by grade, then term).
 - With one CSV per folder or per PDF, each CSV gets its own tab. The buttons work on the tab you're looking at,

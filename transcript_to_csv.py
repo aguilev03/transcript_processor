@@ -906,7 +906,7 @@ def write_excel(rows, template, out_path):
 # WINDOWS (open when the script is run with no arguments)
 # ---------------------------------------------------------------------------
 
-def open_review(root, results, log=print):
+def open_review(root, results, log=print, pdf_lists=None):
     """Review window: editable table on the left, source PDF with the row highlighted on the right."""
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -1190,10 +1190,92 @@ def open_review(root, results, log=print):
                     command=lambda: copy_to_pdf(tab, iid, field))
             else:
                 menu.add_command(label="(no other rows from this PDF)", state="disabled")
+        pdf = (tab["items"][iid].get("_src") or (None,))[0]
+        if pdf:
+            menu.add_separator()
+            add_reread_items(menu, tab, pdf, prefix=f"Re-read {Path(pdf).name} ")
         try:
             menu.tk_popup(e.x_root, e.y_root)
         finally:
             menu.grab_release()
+
+    # ---------------- re-read one PDF with different settings ----------------
+    READ_MODES = [("as 1 column (normal)", 1, False), ("as 2 columns (side-by-side pages)", 2, False),
+                  ("with OCR (scanned PDF)", 1, True), ("with OCR, 2 columns", 2, True)]
+    busy = {"on": False}
+
+    def add_reread_items(menu, tab, pdf, prefix=""):
+        current_mode = tab["read_as"].get(str(pdf))           # only known after a re-read here
+        for label, ncols, ocr in READ_MODES:
+            mark = "  (current)" if (ncols, ocr) == current_mode else ""
+            menu.add_command(label=f"{prefix}{label}{mark}",
+                             command=lambda n=ncols, o=ocr: reread(tab, pdf, n, o))
+
+    def reread(tab, pdf, ncols, ocr):
+        if busy["on"]:
+            messagebox.showinfo("Please wait", "Another PDF is still being read.", parent=win)
+            return
+        end_edit(tab, save=True)
+        pdf = str(pdf)
+        old = [r for r in tab["rows"] if (r.get("_src") or (None,))[0] == pdf]
+        how = [lbl for lbl, n, o in READ_MODES if (n, o) == (ncols, ocr)][0]
+        if old and not messagebox.askyesno(
+                "Re-read PDF", f"Re-read {Path(pdf).name} {how}?\n\nIts {len(old)} row(s) in the preview "
+                f"will be replaced. Changes you made to those rows are lost; other rows are kept.",
+                parent=win):
+            return
+        if ocr and not find_tesseract():
+            messagebox.showerror("OCR not installed", "OCR is not installed on this computer - see "
+                                 "'Scanned PDFs (OCR)' in README.md.", parent=win)
+            return
+        busy["on"] = True
+        status.config(text=f"Reading {Path(pdf).name} {how} ... please wait")
+        notes = []
+
+        def work():
+            try:
+                new = parse_pdf(pdf, ncols, None, ocr, log=notes.append)
+                err = None
+            except Exception as e:                     # damaged PDF, OCR problem, ...
+                new, err = [], e
+            win.after(0, lambda: finish(new, err))
+
+        def finish(new, err):
+            busy["on"] = False
+            if err:
+                messagebox.showerror("Re-read PDF", f"Could not read {Path(pdf).name}:\n{err}", parent=win)
+                update_status()
+                return
+            if not new:
+                detail = "\n".join(n.strip() for n in notes) or "No course lines were recognized."
+                messagebox.showwarning("Re-read PDF", f"No courses found in {Path(pdf).name} {how}.\n\n"
+                                       f"{detail}\n\nThe preview was not changed.", parent=win)
+                update_status()
+                return
+            new_rows = to_output(new)
+            # keep a School you typed for this PDF if the new read found none
+            schools = {r["School"] for r in old if r["School"]}
+            if len(schools) == 1:
+                for r in new_rows:
+                    if not r["School"]:
+                        r["School"] = next(iter(schools))
+            kept = [r for r in tab["rows"] if (r.get("_src") or (None,))[0] != pdf]
+            # suggest requirements for the new rows only; leave the other rows as they are
+            copies = [dict(r) for r in kept] + [dict(r) for r in new_rows]
+            suggest_requirements(copies)
+            for r, c in zip(new_rows, copies[len(kept):]):
+                r.update({k: c[k] for k in ("UIW Requirement", "GPA Sheet", "Comments")})
+            tab["rows"] = sort_rows(kept + new_rows)
+            tab["read_as"][pdf] = (ncols, ocr)
+            tab["dirty"] = True
+            fill(tab, keep=new_rows[0])
+            show_source(new_rows[0])
+            msg = f"{Path(pdf).name} re-read {how}: {len(new_rows)} courses (was {len(old)})"
+            log(msg)
+            flash(msg)
+
+        import threading
+        threading.Thread(target=work, daemon=True).start()
 
     def choose(tab, iid, field):
         tree = tab["tree"]
@@ -1395,7 +1477,7 @@ def open_review(root, results, log=print):
             if not save(tab, ask=False):
                 return
 
-    for out_path, rows in results:
+    for n_job, (out_path, rows) in enumerate(results):
         frame = ttk.Frame(nb)
         nb.add(frame, text=Path(out_path).name)
         tree = ttk.Treeview(frame, columns=cols, displaycolumns=display, show="headings",
@@ -1416,7 +1498,10 @@ def open_review(root, results, log=print):
         xs.grid(row=1, column=0, sticky="ew")
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
-        tab = {"path": Path(out_path), "rows": rows, "tree": tree, "items": {}, "dirty": False}
+        pdf_list = [str(p) for p in pdf_lists[n_job]] if pdf_lists else \
+            list(dict.fromkeys(r["_src"][0] for r in rows if r.get("_src") and r["_src"][0]))
+        tab = {"path": Path(out_path), "rows": rows, "tree": tree, "items": {}, "dirty": False,
+               "pdfs": pdf_list, "read_as": {}}
         tabs.append(tab)
 
         def on_select(e, tab=tab):
@@ -1462,6 +1547,28 @@ def open_review(root, results, log=print):
     ttk.Button(btns, text="Auto-match requirements",
                command=lambda: rematch(current())).pack(side="left")
 
+    reread_btn = ttk.Menubutton(btns, text="Re-read a PDF \u25be")
+    reread_menu = tk.Menu(reread_btn, tearoff=0)
+    reread_btn["menu"] = reread_menu
+
+    def build_reread_menu():
+        reread_menu.delete(0, "end")
+        tab = current()
+        if not tab:
+            return
+        shown = view.get("pdf")
+        pdfs_here = sorted(tab["pdfs"], key=lambda p: p != shown)    # PDF on screen first
+        if not pdfs_here:
+            reread_menu.add_command(label="(no PDFs)", state="disabled")
+        for p in pdfs_here:
+            count = sum(1 for r in tab["rows"] if (r.get("_src") or (None,))[0] == p)
+            sub = tk.Menu(reread_menu, tearoff=0)
+            add_reread_items(sub, tab, p)
+            label = f"{Path(p).name}  ({count} courses)" + ("  - on screen" if p == shown else "")
+            reread_menu.add_cascade(label=label, menu=sub)
+    reread_menu.configure(postcommand=build_reread_menu)
+    reread_btn.pack(side="left", padx=4)
+
     def save_both(tab):
         if save(tab):                                      # asks where to save the CSV
             save_excel(tab, out=str(excel_path_for(tab["path"])))
@@ -1480,7 +1587,8 @@ def open_review(root, results, log=print):
     ttk.Label(left, foreground="gray",
               text="Click a row: shows it in the PDF.  Double-click a cell, or press Enter/F2: edit.  "
                    "Tab: next cell.  Esc: cancel.\nTyping a School fills it in for the whole PDF.  "
-                   "Right-click a cell to copy it to every row from the same PDF.\nDouble-click UIW Requirement / GPA Sheet to pick from a list.  "
+                   "Right-click a cell to copy it to every row from the same PDF, or to re-read that PDF "
+                   "as 2 columns.\nDouble-click UIW Requirement / GPA Sheet to pick from a list.  "
                    "Ctrl+mouse wheel on the PDF: zoom.", justify="left").pack(fill="x")
 
     def on_close():
@@ -1616,7 +1724,8 @@ def run_gui(initial=None):
             try:
                 results = parse_jobs(jobs, cols, school, ocr_var.get(), log)
                 log("Opening the preview...")
-                root.after(0, lambda: open_review(root, results, log))
+                root.after(0, lambda: open_review(root, results, log,
+                                                  pdf_lists=[grp for _, grp in jobs]))
             except Exception as e:
                 log(f"ERROR: {e}")
             root.after(0, lambda: conv_btn.state(["!disabled"]))
