@@ -1,1 +1,3 @@
 pdfplumber>=0.10
+# Optional, for scanned PDFs (also install Tesseract OCR - see README):
+# pytesseract
