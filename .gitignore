@@ -8,5 +8,6 @@ __pycache__/
 *.pyc
 .venv/
 
-# Local settings (remembered template location)
+# Local settings (remembered template location, taught layouts)
 transcript_settings.json
+transcript_layouts.json

@@ -30,6 +30,7 @@ You can also drag PDF files onto the .bat file (or the shortcut) to open the win
      with unofficial transcripts on purpose. The red labels and the Remove UNOFFICIAL button go away, and the window title
      says UNOFFICIAL PROCESSING. The setting is remembered next time; untick it to switch the check back on.
    - **[scanned]** (yellow) means the PDF is a picture with no text. It can only be checked by eye, and it needs OCR to be read.
+   - **[layout: …]** means the PDF will be read with a layout you taught (see *Teach a layout* below).
 2. Choose an output option:
    - **Combine ALL listed PDFs into one CSV**: one student who has several transcripts (e.g. NVC + St. Mary's).
    - **One CSV per folder**: many students at once, if each student has their own folder
@@ -86,8 +87,37 @@ This shows exactly what will go in the CSV. Check it and fix it here, then use t
   - *Science GPA* and *GPA* sheets: one row per course, with its hours under its grade column. Hover over
     a number to see which course it is. Earlier attempts of science courses go in "2nd Grade?".
   - Excel recalculates Overall GPA and Prerequisite Science GPA when you open the file.
+- **Re-read / teach a PDF ▾** also has *Show this PDF* (handy for a PDF where no courses were found) and
+  *Teach a layout from this PDF...*.
 - PDF panel: Zoom -/+, Fit width, Ctrl + mouse wheel to zoom, < Page / Page > to browse,
   **Open PDF** to open it in your normal PDF reader. Drag the divider to resize the two sides.
+
+## Teach a layout (a school the program can't read)
+If a school's transcripts come out with no courses, or with courses mixed up, you can show the program
+where the columns are. You only do this once per school.
+1. Show the PDF: click it in the main list, or in the preview use **Re-read / teach a PDF ▾ > Show this PDF**.
+   Zooming in first (Zoom +) makes it easier.
+2. Click **Teach layout...** above the PDF, then **drag a box around ONE course line**.
+3. A window lists each part of that line, and each part gets a coloured box on the PDF. Say what each part is:
+   **Course number**, **Title**, **Hours**, **Grade**. Use **Dept** if the department (BIOL) is printed in a separate column from the number (1406),
+   **Term** if the term is printed on the course line, and **Ignore** for anything else (quality points, level, …).
+   Pick from the lists, or click a part on the PDF to step through the choices. Course number and Hours are required.
+4. **Term heading:** if the term is printed as a heading above the courses, the nearest one is already filled in.
+   If it's wrong, click **Click it on the PDF** and click the heading. A heading the program doesn't recognize
+   (e.g. "Semester: 201930") is copied as printed, so you can correct the Term column afterwards.
+5. **Recognizing the school:** type or click text that is printed on **every** transcript from that school, e.g. the
+   school name or address. Never use the student's name or ID. Check the **School** name and the **2 columns** box.
+6. Click **Test** to see how many courses the layout finds, then **Save layout**.
+   In the preview you're offered to re-read the PDF with it right away.
+
+From then on, **every PDF that contains that text is read with the layout automatically** (labelled
+[layout: …] in the list). If the layout finds nothing in a PDF, the normal reading is used instead.
+- **Switch it off for one PDF:** in the preview, *Re-read / teach a PDF ▾* (or right-click a row) and choose
+  a reading marked *without the taught layout*. *with the taught layout* switches it back on.
+- **Taught layouts...** in the main window lists the layouts and can delete them. Teaching again with the same
+  school name replaces the old one.
+- Layouts are saved in `transcript_layouts.json` next to the program. It only contains column positions and the
+  recognition text, never student data. Copy it to another computer to share the layouts.
 
 ## Batch mode (optional, advanced)
 You never need this. It's for converting without the window:
@@ -112,8 +142,7 @@ Always double-check OCR results against the PDF.
 - In the window, select the PDF and click **Save extracted text**. It saves (and opens) a .txt file
   with exactly what the program reads from the PDF. From the command line, use `--dump-text`.
   - **The text file says "no text found"**: the PDF is scanned. See *Scanned PDFs* above.
-  - **Text is there, but no courses were found**: the layout is new. Describe the shape of a course
-    line, using made-up data, so the parser can be adjusted. Don't share the real file.
+  - **Text is there, but no courses were found**: the layout is new. Teach it (see *Teach a layout*).
 - Transcript printed in two side-by-side columns? Tick **2-column pages** (`--columns 2`).
 - Wrong or blank school? Type it in **School override** (`--school "..."`). Putting a short name such as
   NWV, NVC, SAC or STMU in the PDF file name also works. Add more names in `SCHOOL_ALIASES`.

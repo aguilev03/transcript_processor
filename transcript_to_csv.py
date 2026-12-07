@@ -20,6 +20,7 @@ Optional for scanned PDFs:  pip install pytesseract  + install Tesseract OCR (se
 
 import argparse
 import csv
+import json
 import os
 import re
 import shutil
@@ -398,7 +399,319 @@ def parse_lines(lines, default_school=None):
     return rows
 
 
-def parse_pdf(pdf_path, columns=1, default_school=None, force_ocr=False, log=print):
+# ---------------------------------------------------------------------------
+# TAUGHT LAYOUTS
+# For a school whose transcripts the normal reader can't understand, you can teach the program
+# once: draw a box around one course line in the PDF and say which part is the course number,
+# title, hours and grade. The column positions are saved in transcript_layouts.json together
+# with some text that is printed on every transcript from that school (e.g. the school name).
+# Any PDF that contains that text is then read with the taught layout.
+# Only positions and that text are saved - never a student's courses or name.
+# ---------------------------------------------------------------------------
+
+LAYOUTS_FILE = Path(__file__).with_name("transcript_layouts.json")
+ROLES = ["Course number", "Dept", "Title", "Hours", "Grade", "Term", "Ignore"]
+LAYOUT_CODE_RE = re.compile(r"^([A-Za-z]{2,5})\s*[-.\s]?\s*(\d{1,5}[A-Za-z]{0,2})\b")
+_match_text_cache = {}
+
+
+def load_layouts():
+    try:
+        data = json.loads(LAYOUTS_FILE.read_text(encoding="utf-8"))
+        return [l for l in data if isinstance(l, dict) and l.get("bands")]
+    except Exception:
+        return []
+
+
+def save_layouts(layouts):
+    LAYOUTS_FILE.write_text(json.dumps(layouts, indent=2), encoding="utf-8")
+    _match_text_cache.clear()
+
+
+def _squash(text):
+    """Lower-case and drop all spaces, so 'Contra  Costa' matches 'ContraCosta'."""
+    return re.sub(r"\s+", "", text or "").lower()
+
+
+def ocr_words(tess, part):
+    """OCR one page (or part of a page). Returns words like pdfplumber's extract_words."""
+    img = part.to_image(resolution=OCR_DPI).original
+    d = tess.image_to_data(img, config="--psm 6", output_type=tess.Output.DICT)
+    scale = 72 / OCR_DPI
+    ox, oy = part.bbox[0], part.bbox[1]
+    out = []
+    for i, word in enumerate(d["text"]):
+        if word.strip():
+            x0, y0 = d["left"][i], d["top"][i]
+            out.append({"text": clean_line(word, ocr=True) or word,
+                        "x0": ox + x0 * scale, "x1": ox + (x0 + d["width"][i]) * scale,
+                        "top": oy + y0 * scale, "bottom": oy + (y0 + d["height"][i]) * scale})
+    return out
+
+
+def page_words(page, allow_ocr=True):
+    """Words on a page with positions. Falls back to OCR for scanned pages (if installed)."""
+    words = [{k: w[k] for k in ("text", "x0", "x1", "top", "bottom")}
+             for w in page.extract_words(x_tolerance=1.5, y_tolerance=3)]
+    if not words and allow_ocr:
+        tess = find_tesseract()
+        if tess:
+            words = ocr_words(tess, page)
+    for w in words:
+        w["text"] = w["text"].replace("–", "-").replace("—", "-")
+    return words
+
+
+def group_lines(words, ytol=3.0):
+    """Group words into lines (top to bottom), each line sorted left to right."""
+    lines = []
+    for w in sorted(words, key=lambda w: (w["top"], w["x0"])):
+        mid = (w["top"] + w["bottom"]) / 2
+        for ln in reversed(lines[-3:]):
+            if abs(ln["mid"] - mid) <= ytol:
+                ln["words"].append(w)
+                break
+        else:
+            lines.append({"mid": mid, "words": [w]})
+    out = []
+    for ln in lines:
+        ws = sorted(ln["words"], key=lambda w: w["x0"])
+        out.append(ws)
+    return out
+
+
+def line_text(ws):
+    return " ".join(w["text"] for w in ws)
+
+
+def line_box(ws):
+    return (min(w["x0"] for w in ws), min(w["top"] for w in ws),
+            max(w["x1"] for w in ws), max(w["bottom"] for w in ws))
+
+
+def chunk_words(ws):
+    """Join words that belong together ('General Biology I') into chunks; columns stay apart."""
+    chunks = []
+    for w in sorted(ws, key=lambda w: w["x0"]):
+        h = max(4.0, w["bottom"] - w["top"])
+        if chunks and w["x0"] - chunks[-1]["x1"] <= 0.6 * h:
+            c = chunks[-1]
+            c["text"] += " " + w["text"]
+            c["x1"] = max(c["x1"], w["x1"])
+            c["top"], c["bottom"] = min(c["top"], w["top"]), max(c["bottom"], w["bottom"])
+        else:
+            chunks.append(dict(w))
+    return chunks
+
+
+def guess_role(text, taken):
+    """First guess of what a chunk of a course line is (the user corrects it)."""
+    t = text.strip("*#()[]")
+    if "Course number" not in taken and LAYOUT_CODE_RE.match(t) \
+            and LAYOUT_CODE_RE.match(t).group(1).upper() not in NOT_PREFIXES:
+        return "Course number"
+    if "Dept" not in taken and "Course number" not in taken and re.fullmatch(r"[A-Z]{2,5}", t):
+        return "Dept"
+    if "Course number" not in taken and "Dept" in taken and re.fullmatch(r"\d{1,5}[A-Z]{0,2}", t):
+        return "Course number"
+    if "Hours" not in taken and NUM_RE.match(t):
+        return "Hours"
+    if "Grade" not in taken and (is_grade(t) or re.fullmatch(r"T[ABCDP][+-]?", t.upper())
+                                 or t.upper() in ("IN PROGRESS", "IP")):
+        return "Grade"
+    if "Term" not in taken and normalize_term(t)[0]:
+        return "Term"
+    if "Title" not in taken and re.search(r"[A-Za-z]{3}", t):
+        return "Title"
+    return "Ignore"
+
+
+def make_layout(name, school, fingerprint, chunks, roles, columns=1, col_offset=0.0,
+                term_example=""):
+    """Build a layout from the chunks of one taught course line and the role of each chunk."""
+    bands = {}
+    for c, role in zip(chunks, roles):
+        b = bands.setdefault(role, [c["x0"], c["x1"]])
+        b[0], b[1] = min(b[0], c["x0"]), max(b[1], c["x1"])
+    layout = {"name": name, "school": school, "fingerprint": fingerprint, "columns": columns,
+              "bands": [{"role": r, "x0": round(b[0] - col_offset, 1), "x1": round(b[1] - col_offset, 1)}
+                        for r, b in sorted(bands.items(), key=lambda kv: kv[1][0])],
+              "term_regex": ""}
+    term_example = (term_example or "").strip()
+    if term_example and not normalize_term(term_example)[0]:
+        # a term heading the normal reader doesn't know: remember its shape (digits can change)
+        layout["term_regex"] = re.sub(r"(\\\d)+|\d+", lambda m: r"\d+", re.escape(term_example))
+    return layout
+
+
+def layout_problems(layout):
+    roles = {b["role"] for b in layout["bands"]}
+    out = []
+    if "Course number" not in roles:
+        out.append("Course number")
+    if "Hours" not in roles:
+        out.append("Hours")
+    return out
+
+
+def _band_for(word, bands):
+    """Which band a word belongs to. Text that runs on past a column (long titles) stays with the
+    column on its left unless it reaches into the next column."""
+    cx = (word["x0"] + word["x1"]) / 2
+    for i, b in enumerate(bands):
+        if b["x0"] <= cx <= b["x1"]:
+            return b
+    for i, b in enumerate(bands):
+        slack = 6 + 0.3 * (b["x1"] - b["x0"])
+        if word["x1"] >= b["x0"] - slack and word["x0"] <= b["x1"] + slack:
+            if b["x0"] - slack <= cx <= b["x1"] + slack:
+                return b
+    left = [b for b in bands if b["x1"] < cx]
+    if not left:
+        return None
+    b = left[-1]
+    if b is bands[-1] and b["role"] != "Title" and word["x0"] - b["x1"] > 60:
+        return None                                 # far right of the last column: page footer etc.
+    return b
+
+
+def _layout_course(parts, layout):
+    """Turn the text of each band of one line into a course dict, or None."""
+    code = parts.get("Course number", "").strip()
+    dept = parts.get("Dept", "").strip()
+    if dept:
+        if not re.fullmatch(r"[A-Za-z]{2,5}", dept) or not re.fullmatch(r"\d{1,5}[A-Za-z]{0,2}\S*", code):
+            return None
+        prefix, number = dept.upper(), re.match(r"\d{1,5}[A-Za-z]{0,2}", code).group(0).upper()
+    else:
+        m = LAYOUT_CODE_RE.match(code)
+        if not m:
+            return None
+        prefix, number = m.group(1).upper(), m.group(2).upper()
+    if prefix in NOT_PREFIXES or prefix in SEASONS or re.fullmatch(r"(19|20)\d\d", number):
+        return None
+
+    credits = ""
+    for n in re.findall(r"\d{1,2}(?:\.\d{1,3})?|\.\d{1,3}", parts.get("Hours", "")):
+        if 0 <= float(n) <= 12:
+            credits = f"{float(n):g}"
+            break
+    grade_txt = parts.get("Grade", "").strip()
+    if not credits and not grade_txt:
+        return None
+
+    comments, transfer = [], False
+    grade = grade_txt.split()[0].strip("*#()[]").upper() if grade_txt else ""
+    if re.fullmatch(r"T[ABCDP][+-]?", grade):
+        comments.append(f"Transfer grade {grade}")
+        grade, transfer = grade[1:], True
+    elif re.fullmatch(r"IN\s*PROGRESS|IP|IN|", grade_txt.upper()):
+        grade = "IN PROGRESS"
+    elif not is_grade(grade):
+        grade = grade_txt                                   # keep what is printed; easy to fix by hand
+    course = {"prefix": prefix, "code": f"{prefix} {number}",
+              "title": re.sub(r"\s+", " ", parts.get("Title", "")).strip(" -:"),
+              "credits": credits, "grade": grade, "comments": "; ".join(comments),
+              "transfer": transfer, "term": ""}
+    if parts.get("Term"):
+        t, _ = normalize_term(parts["Term"])
+        course["term"] = t or parts["Term"].strip()
+    return course
+
+
+def parse_with_layout(pdf_path, layout, default_school=None):
+    """Read a PDF using a taught layout. Returns the same course dicts as parse_lines.
+    Also tries the other page setting (1 or 2 columns), because one school can print both kinds."""
+    taught = int(layout.get("columns") or 1)
+    with pdfplumber.open(pdf_path) as pdf:
+        pages = [(page.width, page_words(page)) for page in pdf.pages]
+    best = _parse_layout_pages(pages, layout, taught, default_school)
+    other = _parse_layout_pages(pages, layout, 3 - taught, default_school)
+    return other if len(other) > len(best) else best
+
+
+def _parse_layout_pages(pages, layout, ncols, default_school=None):
+    bands = sorted(layout["bands"], key=lambda b: b["x0"])
+    term_re = re.compile(layout["term_regex"], re.I) if layout.get("term_regex") else None
+    school = default_school or layout.get("school") or ""
+    rows, term = [], ""
+    for pno, (page_width, words) in enumerate(pages, 1):
+        w = page_width / ncols
+        for k in range(ncols):
+            off = k * w
+            half = [x for x in words if ncols == 1 or k * w <= (x["x0"] + x["x1"]) / 2 < (k + 1) * w]
+            last = None
+            for ws in group_lines(half):
+                text = line_text(ws)
+                parts = {}
+                for word in ws:
+                    rel = dict(word, x0=word["x0"] - off, x1=word["x1"] - off)
+                    b = _band_for(rel, bands)
+                    if b:
+                        parts[b["role"]] = (parts.get(b["role"], "") + " " + word["text"]).strip()
+                course = _layout_course(parts, layout)
+                if course:
+                    if course["term"]:
+                        term = course["term"]
+                    course.update(term=course["term"] or term, school=school, page=pno,
+                                  bbox=line_box(ws))
+                    rows.append(course)
+                    last = (course, ws)
+                    continue
+                t = None
+                if term_re:
+                    m = term_re.search(text)
+                    if m:
+                        t = normalize_term(m.group(0))[0] or m.group(0).strip()
+                if not t:
+                    t, _ = normalize_term(text)
+                if t:
+                    term, last = t, None
+                    continue
+                # wrapped title: only title text, just below the course line
+                if last and set(parts) == {"Title"} and not NOISE_WORDS.search(text) \
+                        and line_box(ws)[1] - line_box(last[1])[3] < 2 * (ws[0]["bottom"] - ws[0]["top"]) + 4:
+                    c = last[0]
+                    c["title"] = f"{c['title']} {parts['Title']}".strip()
+                    c["bbox"] = union(c["bbox"], line_box(ws))
+                last = None
+    return rows
+
+
+def match_text(pdf_path):
+    """Text of the first two pages (or OCR of page 1 for a scan), for recognizing a school."""
+    p = Path(pdf_path)
+    try:
+        key = (str(p), p.stat().st_mtime)
+    except OSError:
+        return ""
+    if key not in _match_text_cache:
+        text = ""
+        try:
+            with pdfplumber.open(p) as doc:
+                text = " ".join((pg.extract_text() or "") for pg in doc.pages[:2])
+                if len(text.strip()) < 30 and doc.pages and any(l.get("ocr") for l in load_layouts()):
+                    tess = find_tesseract()
+                    if tess:
+                        text = " ".join(t for t, _ in ocr_lines(tess, doc.pages[0]))
+        except Exception:
+            pass
+        _match_text_cache[key] = _squash(text)
+    return _match_text_cache[key]
+
+
+def find_layout(pdf_path, layouts=None):
+    """The taught layout whose recognition text appears in this PDF (longest text wins), or None."""
+    layouts = load_layouts() if layouts is None else layouts
+    if not layouts:
+        return None
+    text = match_text(pdf_path)
+    hits = [l for l in layouts if _squash(l.get("fingerprint")) and _squash(l["fingerprint"]) in text]
+    return max(hits, key=lambda l: len(_squash(l["fingerprint"]))) if hits else None
+
+
+def parse_pdf(pdf_path, columns=1, default_school=None, force_ocr=False, log=print,
+              use_layout=True):
     """Try several extraction methods and keep the one that finds the most courses."""
     pdf_path = Path(pdf_path)
     if default_school is None:                     # school from file name, e.g. "NWV Transcript.pdf"
@@ -407,7 +720,17 @@ def parse_pdf(pdf_path, columns=1, default_school=None, force_ocr=False, log=pri
         file_school = default_school
 
     best, best_method, text_chars = [], None, 0
-    methods = ["ocr"] if force_ocr else ["text", "layout", "tight"]
+    layout = find_layout(pdf_path) if use_layout else None
+    if layout:
+        try:
+            best = parse_with_layout(pdf_path, layout, default_school)
+            best_method = f"taught layout '{layout['name']}'"
+        except Exception as e:
+            log(f"  (taught layout '{layout['name']}' failed: {e})")
+        if not best:
+            log(f"  {pdf_path.name}: the taught layout '{layout['name']}' found no courses; "
+                f"using the normal reading.")
+    methods = [] if best else ["ocr"] if force_ocr else ["text", "layout", "tight"]
     for method in methods:
         try:
             lines = extract_lines(pdf_path, columns, method)
@@ -987,7 +1310,7 @@ def write_excel(rows, template, out_path):
 class PdfViewer:
     """Scrollable PDF page view with zoom / page buttons and an optional highlighted line."""
 
-    def __init__(self, parent, hint="", empty_text="", min_fit_zoom=1.2):
+    def __init__(self, parent, hint="", empty_text="", min_fit_zoom=1.2, on_teach=None):
         import tkinter as tk
         from tkinter import ttk
         self.tk = tk
@@ -996,6 +1319,7 @@ class PdfViewer:
         self.cache, self.sizes = {}, {}
         self.empty_text = empty_text
         self.min_fit_zoom = min_fit_zoom
+        self.on_teach, self.teach = on_teach, None
 
         self.title_lbl = ttk.Label(parent, text=hint)
         self.title_lbl.pack(fill="x")
@@ -1017,6 +1341,8 @@ class PdfViewer:
                          ("Fit width", self.fit), ("< Page", lambda: self.flip(-1)),
                          ("Page >", lambda: self.flip(1)), ("Open PDF", self.open_pdf)]:
             ttk.Button(bar, text=txt, command=cmd, width=len(txt)).pack(side="left", padx=1)
+        if on_teach:
+            ttk.Button(bar, text="Teach layout...", command=self.start_teach).pack(side="left", padx=(8, 1))
 
         c.bind("<MouseWheel>", self._on_wheel)
         c.bind("<Button-4>", lambda e: c.yview_scroll(-3, "units"))   # Linux
@@ -1074,7 +1400,10 @@ class PdfViewer:
         v["photo"] = ImageTk.PhotoImage(img)
         c.create_image(0, 0, anchor="nw", image=v["photo"])
         c.configure(scrollregion=(0, 0, img.width, img.height))
-        self.title_lbl.config(text=f"{Path(v['pdf']).name}   -   page {v['page']} of {v['pages']}")
+        if self.teach:
+            self._draw_teach()
+        else:
+            self.title_lbl.config(text=f"{Path(v['pdf']).name}   -   page {v['page']} of {v['pages']}")
         if scroll and bb:
             c.update_idletasks()
             c.yview_moveto(max(0, (bb[1] * z - c.winfo_height() / 3) / img.height))
@@ -1085,6 +1414,8 @@ class PdfViewer:
 
     def show(self, pdf, page=1, bbox=None):
         pdf = str(pdf) if pdf else None
+        if self.teach and pdf != self.teach["pdf"]:
+            self.end_teach()
         if pdf != self.view["pdf"]:
             self.view["fit"] = True                        # new PDF: start at fit-width
         self.view.update(pdf=pdf, page=page or 1, bbox=bbox)
@@ -1115,6 +1446,342 @@ class PdfViewer:
             self.zoom(1.1 if e.delta > 0 else 0.9)
         else:
             self.canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
+
+    # -- teaching a layout: drag a box around one course line, then say what each part is --
+    ROLE_COLORS = {"Course number": "#d62728", "Dept": "#ff7f0e", "Title": "#1f77b4", "Hours": "#2ca02c",
+                   "Grade": "#9467bd", "Term": "#8c564b", "Ignore": "#7f7f7f"}
+
+    def _to_pdf(self, e):
+        z = self.view["zoom"]
+        return self.canvas.canvasx(e.x) / z, self.canvas.canvasy(e.y) / z
+
+    def _teach_hint(self, text):
+        self.title_lbl.config(text=text, foreground="#c00000")
+
+    def start_teach(self):
+        from tkinter import messagebox
+        if not self.view["pdf"]:
+            messagebox.showinfo("Teach a layout", "Show the PDF first (click it in the list), then click "
+                                "Teach layout.", parent=self.canvas)
+            return
+        if self.teach:
+            return
+        self.teach = {"stage": "box", "start": None, "box": None, "pdf": self.view["pdf"],
+                      "page": self.view["page"]}
+        c = self.canvas
+        c.config(cursor="crosshair")
+        c.bind("<ButtonPress-1>", self._t_press)
+        c.bind("<B1-Motion>", self._t_drag)
+        c.bind("<ButtonRelease-1>", self._t_release)
+        c.bind("<Escape>", lambda e: self.end_teach())
+        c.focus_set()
+        self.view["bbox"] = None
+        self.render(scroll=False)
+        self._teach_hint("TEACH A LAYOUT: drag a box around ONE course line (Esc = cancel)")
+
+    def end_teach(self):
+        t, self.teach = self.teach, None
+        if not t:
+            return
+        if t.get("dlg") is not None:
+            try:
+                t["dlg"].destroy()
+            except Exception:
+                pass
+        c = self.canvas
+        for ev in ("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>", "<Escape>"):
+            c.unbind(ev)
+        c.config(cursor="")
+        self.title_lbl.config(foreground="")
+        self.render(scroll=False)
+
+    def _t_press(self, e):
+        t = self.teach
+        x, y = self._to_pdf(e)
+        if t["stage"] == "box":
+            t["start"], t["box"] = (x, y), None
+        elif t.get("pick"):                               # picking a heading / school text line
+            self._t_pick(x, y)
+        else:                                             # click a part: next role
+            for i, ch in enumerate(t.get("chunks", [])):
+                if ch["x0"] - 2 <= x <= ch["x1"] + 2 and ch["top"] - 3 <= y <= ch["bottom"] + 3:
+                    var = t["role_vars"][i]
+                    var.set(ROLES[(ROLES.index(var.get()) + 1) % len(ROLES)])
+                    break
+
+    def _t_drag(self, e):
+        t = self.teach
+        if t["stage"] == "box" and t["start"]:
+            x, y = self._to_pdf(e)
+            t["box"] = (min(t["start"][0], x), min(t["start"][1], y),
+                        max(t["start"][0], x), max(t["start"][1], y))
+            self._draw_teach()
+
+    def _t_release(self, e):
+        from tkinter import messagebox
+        t = self.teach
+        if t["stage"] != "box" or not t.get("box"):
+            return
+        bx = t["box"]
+        if bx[2] - bx[0] < 10 or bx[3] - bx[1] < 3:
+            return
+        t["page"] = self.view["page"]
+        self.canvas.config(cursor="watch")
+        self.canvas.update_idletasks()
+        try:
+            with pdfplumber.open(t["pdf"]) as doc:
+                page = doc.pages[t["page"] - 1]
+                t["page_w"] = page.width
+                t["words"] = page_words(page)
+                t["ocr"] = not page.extract_words()
+                if t["page"] != 1:
+                    t["first_words"] = page_words(doc.pages[0])
+                else:
+                    t["first_words"] = t["words"]
+        except Exception as ex:
+            messagebox.showerror("Teach a layout", f"Could not read this page:\n{ex}", parent=self.canvas)
+            self.end_teach()
+            return
+        finally:
+            self.canvas.config(cursor="crosshair")
+        inside = [w for w in t["words"]
+                  if bx[0] <= (w["x0"] + w["x1"]) / 2 <= bx[2] and bx[1] <= (w["top"] + w["bottom"]) / 2 <= bx[3]]
+        if not inside:
+            msg = ("There is no text in that box." if t["words"] else
+                   "This page has no text (it is a scanned picture). Install OCR first - see README.md.")
+            messagebox.showinfo("Teach a layout", msg + "\n\nDrag a box around one course line.",
+                                parent=self.canvas)
+            t["box"] = None
+            self._draw_teach()
+            if not t["words"]:
+                self.end_teach()
+            return
+        line = max(group_lines(inside), key=len)          # several lines in the box: use the fullest
+        t["chunks"] = chunk_words(line)
+        t["stage"] = "assign"
+        self._teach_dialog()
+
+    def _t_lines(self, words):
+        return [(line_text(ws), line_box(ws)) for ws in group_lines(words)]
+
+    def _t_pick(self, x, y):
+        t = self.teach
+        var, what = t.pop("pick")
+        words = t["words"] if self.view["page"] == t["page"] else []
+        if self.view["page"] != t["page"]:
+            try:
+                with pdfplumber.open(t["pdf"]) as doc:
+                    words = page_words(doc.pages[self.view["page"] - 1])
+            except Exception:
+                words = []
+        for text, b in self._t_lines(words):
+            if b[1] - 3 <= y <= b[3] + 3 and b[0] - 30 <= x <= b[2] + 30:
+                # the words near the click (a heading line can also hold other columns)
+                near = [w for ws in group_lines(words) if line_box(ws) == b for w in chunk_words(ws)
+                        if w["x0"] - 30 <= x <= w["x1"] + 30]
+                var.set(near[0]["text"] if near else text)
+                break
+        self._teach_hint("Now say what each coloured part is (or click a part on the PDF to change it).")
+        t["dlg"].deiconify()
+        t["dlg"].lift()
+
+    def _draw_teach(self):
+        c, t = self.canvas, self.teach
+        c.delete("teach")
+        if not t or self.view["pdf"] != t["pdf"] or self.view["page"] != t["page"]:
+            return
+        z = self.view["zoom"]
+        if t["stage"] == "box" and t.get("box"):
+            b = t["box"]
+            c.create_rectangle(b[0] * z, b[1] * z, b[2] * z, b[3] * z, outline="#c00000", width=2,
+                               dash=(5, 3), tags="teach")
+        short = {"Course number": "No.", "Hours": "Hrs", "Ignore": "-"}
+        for i, (ch, var) in enumerate(zip(t.get("chunks", []), t.get("role_vars", []))):
+            col = self.ROLE_COLORS.get(var.get(), "#7f7f7f")
+            c.create_rectangle(ch["x0"] * z - 2, ch["top"] * z - 2, ch["x1"] * z + 2, ch["bottom"] * z + 2,
+                               outline=col, width=3, tags="teach")
+            above = i % 2 == 0                            # alternate above / below so labels don't overlap
+            c.create_text(ch["x0"] * z, (ch["top"] * z - 4) if above else (ch["bottom"] * z + 4),
+                          anchor="sw" if above else "nw", text=short.get(var.get(), var.get()), fill=col,
+                          font=("Segoe UI", 9, "bold"), tags="teach")
+
+    def _teach_dialog(self):
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+        t = self.teach
+        top = self.canvas.winfo_toplevel()
+        dlg = t["dlg"] = tk.Toplevel(top)
+        dlg.title("Teach a layout")
+        dlg.transient(top)
+        dlg.protocol("WM_DELETE_WINDOW", self.end_teach)
+        dlg.bind("<Escape>", lambda e: self.end_teach())
+        f = ttk.Frame(dlg, padding=10)
+        f.pack(fill="both", expand=True)
+
+        ttk.Label(f, text="1. What is each part of the course line?", font=("Segoe UI", 10, "bold")) \
+            .grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, foreground="gray", text="Pick from the lists, or click a part on the PDF to change it. "
+                  "Course number and Hours are needed.\nIf the department (BIOL) is printed in its own "
+                  "column, mark it Dept. Mark extra columns (points, level, ...) Ignore.") \
+            .grid(row=1, column=0, columnspan=3, sticky="w")
+        taken, t["role_vars"] = set(), []
+        r = 2
+        for ch in t["chunks"]:
+            role = guess_role(ch["text"], taken)
+            if role != "Ignore":
+                taken.add(role)
+            var = tk.StringVar(value=role)
+            t["role_vars"].append(var)
+            sw = tk.Label(f, width=2, background=self.ROLE_COLORS[role])
+            sw.grid(row=r, column=0, sticky="ns", pady=1)
+            e = ttk.Entry(f, width=34)
+            e.insert(0, ch["text"])
+            e.state(["readonly"])
+            e.grid(row=r, column=1, sticky="we", padx=4, pady=1)
+            cb = ttk.Combobox(f, values=ROLES, textvariable=var, state="readonly", width=16)
+            cb.grid(row=r, column=2, sticky="w", pady=1)
+            var.trace_add("write", lambda *a, v=var, s=sw: (
+                s.config(background=self.ROLE_COLORS.get(v.get(), "#7f7f7f")), self._draw_teach()))
+            r += 1
+
+        # term heading: nearest line above the box that looks like a term
+        above = [(text, b) for text, b in self._t_lines(t["words"]) if b[3] <= t["chunks"][0]["top"] + 1]
+        term_guess = ""
+        for text, b in reversed(above):
+            if normalize_term(text)[0] or re.search(r"\b(term|semester|session|quarter)\b", text, re.I):
+                term_guess = text
+                break
+        # school + recognition text: first line on page 1 that names a school
+        first_lines = [text for text, _ in self._t_lines(t["first_words"])]
+        fp_guess = next((x for x in first_lines if re.search(
+            r"\b(college|university|institute|academy|district|school)\b", x, re.I)), "")
+        school_guess = (find_school(fp_guess) or find_school(" ".join(first_lines[:15]))
+                        or find_school(Path(t["pdf"]).stem.replace("_", " ")) or fp_guess)
+        # side-by-side pages? (other text at the same height in the other half of the page)
+        bx, half = t["box"], t["page_w"] / 2
+        in_left = bx[2] <= half + 10
+        in_right = bx[0] >= half - 10
+        mid = (t["chunks"][0]["top"] + t["chunks"][0]["bottom"]) / 2
+        other = [w for w in t["words"] if abs((w["top"] + w["bottom"]) / 2 - mid) < 3
+                 and ((in_left and w["x0"] > half) or (in_right and w["x1"] < half))]
+        two_guess = (in_left or in_right) and len(other) >= 2
+
+        def pick(var, what):
+            t["pick"] = (var, what)
+            dlg.withdraw()
+            self._teach_hint(f"Click the {what} on the PDF")
+
+        term_var = tk.StringVar(value=term_guess)
+        fp_var = tk.StringVar(value=fp_guess)
+        school_var = tk.StringVar(value=school_guess)
+        two_var = tk.BooleanVar(value=two_guess)
+
+        ttk.Label(f, text="2. A term heading (e.g. 'Fall 2023'), if the term is not on the course line:",
+                  font=("Segoe UI", 10, "bold")).grid(row=r, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        r += 1
+        ttk.Entry(f, textvariable=term_var, width=34).grid(row=r, column=1, sticky="we", padx=4)
+        ttk.Button(f, text="Click it on the PDF",
+                   command=lambda: pick(term_var, "term heading")).grid(row=r, column=2, sticky="w")
+        r += 1
+        ttk.Label(f, text="3. Text printed on EVERY transcript from this school (used to recognize them):",
+                  font=("Segoe UI", 10, "bold")).grid(row=r, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        r += 1
+        ttk.Label(f, foreground="gray", text="For example the school name or address - NOT the student's "
+                  "name or ID.").grid(row=r, column=0, columnspan=3, sticky="w")
+        r += 1
+        ttk.Entry(f, textvariable=fp_var, width=34).grid(row=r, column=1, sticky="we", padx=4)
+        ttk.Button(f, text="Click it on the PDF",
+                   command=lambda: pick(fp_var, "school name / header text")).grid(row=r, column=2, sticky="w")
+        r += 1
+        ttk.Label(f, text="School (goes in the School column):").grid(row=r, column=0, columnspan=2,
+                                                                     sticky="w", pady=(10, 0))
+        r += 1
+        ttk.Entry(f, textvariable=school_var, width=34).grid(row=r, column=1, sticky="we", padx=4)
+        r += 1
+        ttk.Checkbutton(f, text="Pages are printed in 2 columns (side by side)", variable=two_var) \
+            .grid(row=r, column=1, columnspan=2, sticky="w", pady=(6, 0))
+        r += 1
+        result = ttk.Label(f, text="", foreground="#1a5fb4", justify="left", wraplength=520)
+        result.grid(row=r + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        def build():
+            roles = [v.get() for v in t["role_vars"]]
+            ncols = 2 if two_var.get() else 1
+            off = half if (ncols == 2 and in_right) else 0.0
+            school = school_var.get().strip()
+            fp = re.sub(r"\s+", " ", fp_var.get()).strip()
+            layout = make_layout(school or fp[:40] or Path(t["pdf"]).stem, school, fp, t["chunks"], roles,
+                                 columns=ncols, col_offset=off, term_example=term_var.get())
+            layout["ocr"] = bool(t.get("ocr"))
+            return layout
+
+        def test():
+            layout = build()
+            missing = layout_problems(layout)
+            if missing:
+                result.config(text="Please mark: " + " and ".join(missing), foreground="#c00000")
+                return None
+            dlg.config(cursor="watch")
+            dlg.update_idletasks()
+            try:
+                rows = parse_with_layout(t["pdf"], layout)
+            except Exception as ex:
+                result.config(text=f"Could not test: {ex}", foreground="#c00000")
+                return None
+            finally:
+                dlg.config(cursor="")
+            if not rows:
+                result.config(text="This layout finds NO courses in this PDF. Check the parts above.",
+                              foreground="#c00000")
+                return layout
+            sample = "\n".join(f"  {x['code']}  {x['title'][:30]}  |  {x['term'] or '(no term)'}  |  "
+                               f"{x['credits'] or '?'} hrs  |  {x['grade']}" for x in rows[:4])
+            result.config(text=f"This layout finds {len(rows)} courses in this PDF, e.g.:\n{sample}",
+                          foreground="#1a5fb4")
+            return layout
+
+        def save():
+            layout = test()
+            if not layout:
+                return
+            fp = layout["fingerprint"]
+            if len(_squash(fp)) < 5:
+                messagebox.showwarning("Teach a layout", "Type (or click) text printed on every transcript "
+                                       "from this school, e.g. the school name.", parent=dlg)
+                return
+            if _squash(fp) not in match_text(t["pdf"]):
+                messagebox.showwarning("Teach a layout", f"'{fp}' is not found on the first pages of this "
+                                       "PDF, so it can't be used to recognize it. Pick other text.", parent=dlg)
+                return
+            layouts = load_layouts()
+            same = [l for l in layouts if l["name"].lower() == layout["name"].lower()]
+            if same and not messagebox.askyesno("Teach a layout", f"A layout called '{layout['name']}' "
+                                                "already exists. Replace it?", parent=dlg):
+                return
+            layouts = [l for l in layouts if l not in same] + [layout]
+            try:
+                save_layouts(layouts)
+            except OSError as ex:
+                messagebox.showerror("Teach a layout", f"Could not save the layout:\n{ex}", parent=dlg)
+                return
+            pdf = t["pdf"]
+            self.end_teach()
+            if self.on_teach:
+                self.on_teach(pdf, layout)
+
+        btns = ttk.Frame(f)
+        btns.grid(row=r, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        ttk.Button(btns, text="Test", command=test).pack(side="left")
+        ttk.Button(btns, text="Save layout", command=save).pack(side="left", padx=6)
+        ttk.Button(btns, text="Cancel", command=self.end_teach).pack(side="left")
+        f.columnconfigure(1, weight=1)
+
+        self._teach_hint("Now say what each coloured part is (or click a part on the PDF to change it).")
+        self._draw_teach()
+        dlg.update_idletasks()
+        # put the dialog beside the PDF, not on top of it
+        x = max(0, self.canvas.winfo_rootx() - dlg.winfo_reqwidth() - 10)
+        dlg.geometry(f"+{x}+{max(0, self.canvas.winfo_rooty())}")
 
     def _on_resize(self, e):                               # re-fit the page when the panel changes size
         if abs(e.width - self._resize["w"]) < 20:
@@ -1172,7 +1839,8 @@ def open_review(root, results, log=print, pdf_lists=None):
 
     # ---------------- PDF viewer ----------------
     pv = PdfViewer(right, hint="Click a course row to see where it came from",
-                   empty_text="This row was added by hand - there is no source line.")
+                   empty_text="This row was added by hand - there is no source line.",
+                   on_teach=lambda pdf, layout: after_teach(pdf, layout))
     view = pv.view
 
     def show_source(row):
@@ -1354,6 +2022,8 @@ def open_review(root, results, log=print, pdf_lists=None):
         if pdf:
             menu.add_separator()
             add_reread_items(menu, tab, pdf, prefix=f"Re-read {Path(pdf).name} ")
+            menu.add_command(label=f"Teach a layout from {Path(pdf).name}...",
+                             command=lambda: teach_from(pdf))
         try:
             menu.tk_popup(e.x_root, e.y_root)
         finally:
@@ -1364,22 +2034,55 @@ def open_review(root, results, log=print, pdf_lists=None):
                   ("with OCR (scanned PDF)", 1, True), ("with OCR, 2 columns", 2, True)]
     busy = {"on": False}
 
-    def add_reread_items(menu, tab, pdf, prefix=""):
+    def add_reread_items(menu, tab, pdf, prefix="", extras=False):
         current_mode = tab["read_as"].get(str(pdf))           # only known after a re-read here
+        layout = find_layout(pdf)
+        if layout:
+            mark = "  (current)" if current_mode == "layout" else ""
+            menu.add_command(label=f"{prefix}with the taught layout '{layout['name']}'{mark}",
+                             command=lambda: reread(tab, pdf, 1, False, True))
+            menu.add_separator()
         for label, ncols, ocr in READ_MODES:
             mark = "  (current)" if (ncols, ocr) == current_mode else ""
+            if layout:
+                label += " - without the taught layout"
             menu.add_command(label=f"{prefix}{label}{mark}",
                              command=lambda n=ncols, o=ocr: reread(tab, pdf, n, o))
+        if extras:
+            menu.add_separator()
+            menu.add_command(label="Show this PDF", command=lambda: pv.show(pdf, 1))
+            menu.add_command(label="Teach a layout from this PDF...", command=lambda: teach_from(pdf))
 
-    def reread(tab, pdf, ncols, ocr):
+    def teach_from(pdf):
+        pv.show(pdf, view["page"] if view.get("pdf") == str(pdf) else 1)
+        pv.start_teach()
+
+    def after_teach(pdf, layout):
+        tab = current()
+        if tab and pdf not in tab["pdfs"]:
+            tab = next((t for t in tabs if pdf in t["pdfs"]), tab)
+        if not tab:
+            return
+        if messagebox.askyesno("Layout saved", f"Layout '{layout['name']}' is saved. PDFs that contain\n"
+                               f"'{layout['fingerprint']}'\nare read with it from now on.\n\n"
+                               f"Re-read {Path(pdf).name} with it now?", parent=win):
+            if tab is not current():
+                nb.select(tabs.index(tab))
+            reread(tab, pdf, 1, False, True, confirm=False)
+
+    def reread(tab, pdf, ncols, ocr, use_layout=False, confirm=True):
         if busy["on"]:
             messagebox.showinfo("Please wait", "Another PDF is still being read.", parent=win)
             return
         end_edit(tab, save=True)
         pdf = str(pdf)
         old = [r for r in tab["rows"] if (r.get("_src") or (None,))[0] == pdf]
-        how = [lbl for lbl, n, o in READ_MODES if (n, o) == (ncols, ocr)][0]
-        if old and not messagebox.askyesno(
+        if use_layout:
+            layout = find_layout(pdf)
+            how = f"with the taught layout '{layout['name']}'" if layout else "with the taught layout"
+        else:
+            how = [lbl for lbl, n, o in READ_MODES if (n, o) == (ncols, ocr)][0]
+        if confirm and old and not messagebox.askyesno(
                 "Re-read PDF", f"Re-read {Path(pdf).name} {how}?\n\nIts {len(old)} row(s) in the preview "
                 f"will be replaced. Changes you made to those rows are lost; other rows are kept.",
                 parent=win):
@@ -1394,7 +2097,7 @@ def open_review(root, results, log=print, pdf_lists=None):
 
         def work():
             try:
-                new = parse_pdf(pdf, ncols, None, ocr, log=notes.append)
+                new = parse_pdf(pdf, ncols, None, ocr, log=notes.append, use_layout=use_layout)
                 err = None
             except Exception as e:                     # damaged PDF, OCR problem, ...
                 new, err = [], e
@@ -1426,7 +2129,7 @@ def open_review(root, results, log=print, pdf_lists=None):
             for r, c in zip(new_rows, copies[len(kept):]):
                 r.update({k: c[k] for k in ("UIW Requirement", "GPA Sheet", "Comments")})
             tab["rows"] = sort_rows(kept + new_rows)
-            tab["read_as"][pdf] = (ncols, ocr)
+            tab["read_as"][pdf] = "layout" if use_layout else (ncols, ocr)
             tab["dirty"] = True
             fill(tab, keep=new_rows[0])
             show_source(new_rows[0])
@@ -1758,7 +2461,7 @@ def open_review(root, results, log=print, pdf_lists=None):
     ttk.Button(btns, text="Auto-match requirements",
                command=lambda: rematch(current())).pack(side="left")
 
-    reread_btn = ttk.Menubutton(btns, text="Re-read a PDF \u25be")
+    reread_btn = ttk.Menubutton(btns, text="Re-read / teach a PDF \u25be")
     reread_menu = tk.Menu(reread_btn, tearoff=0)
     reread_btn["menu"] = reread_menu
 
@@ -1774,7 +2477,7 @@ def open_review(root, results, log=print, pdf_lists=None):
         for p in pdfs_here:
             count = sum(1 for r in tab["rows"] if (r.get("_src") or (None,))[0] == p)
             sub = tk.Menu(reread_menu, tearoff=0)
-            add_reread_items(sub, tab, p)
+            add_reread_items(sub, tab, p, extras=True)
             label = f"{Path(p).name}  ({count} courses)" + ("  - on screen" if p == shown else "")
             reread_menu.add_cascade(label=label, menu=sub)
     reread_menu.configure(postcommand=build_reread_menu)
@@ -1850,7 +2553,9 @@ def run_gui(initial=None):
     viewer_frame = ttk.Frame(paned, padding=6)
     paned.add(frm, minsize=560, stretch="always")
     paned.add(viewer_frame, minsize=300, stretch="always")
-    pv = PdfViewer(viewer_frame, hint="Click a PDF in the list to preview it here.", min_fit_zoom=0.3)
+    pv = PdfViewer(viewer_frame, hint="Click a PDF in the list to preview it here.", min_fit_zoom=0.3,
+                   on_teach=lambda pdf, layout: after_teach(pdf, layout))
+    layout_of = {}                    # Path -> name of the taught layout that reads it
 
     # "Unofficial processing" turns the UNOFFICIAL check off (remembered between runs)
     unofficial_mode = tk.BooleanVar(value=bool(load_settings().get("unofficial_mode", False)))
@@ -1877,7 +2582,8 @@ def run_gui(initial=None):
             flag = flags.get(p)
             if bypass and flag == "unofficial":
                 flag = ""                                  # unofficial processing: don't flag
-            lb.insert("end", f"{LABELS.get(flag, '')}{p.name}      ({p.parent})")
+            lay = f"[layout: {layout_of[p]}]  " if layout_of.get(p) else ""
+            lb.insert("end", f"{LABELS.get(flag, '')}{lay}{p.name}      ({p.parent})")
             if flag in COLORS:
                 lb.itemconfig(i, foreground=COLORS[flag][0], background=COLORS[flag][1])
             if p in keep:
@@ -1903,11 +2609,58 @@ def run_gui(initial=None):
             flags.setdefault(p, None)
 
         def work():
+            layouts = load_layouts()
             for p in new:
                 if flags.get(p) is None:
                     flags[p] = pdf_flag(p)
+                layout_of[p] = (find_layout(p, layouts) or {}).get("name")
             root.after(0, lambda: refresh(keep=[pdfs[i] for i in lb.curselection() if i < len(pdfs)]))
         threading.Thread(target=work, daemon=True).start()
+
+    def recheck_layouts():
+        layout_of.clear()
+        check_flags(list(pdfs))
+
+    def after_teach(pdf, layout):
+        log(f"Saved layout '{layout['name']}': PDFs containing '{layout['fingerprint']}' are now read "
+            f"with it. Click 'Convert and preview' to use it.")
+        recheck_layouts()
+
+    def manage_layouts():
+        dlg = tk.Toplevel(root)
+        dlg.title("Taught layouts")
+        dlg.transient(root)
+        f = ttk.Frame(dlg, padding=10)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="A PDF that contains a layout's text is read with that layout.\n"
+                          "To teach a new one: click a PDF in the list, then 'Teach layout...' above the PDF.",
+                  justify="left").pack(anchor="w")
+        box = tk.Listbox(f, width=90, height=10, exportselection=False)
+        box.pack(fill="both", expand=True, pady=6)
+
+        def fill_box():
+            box.delete(0, "end")
+            for l in load_layouts():
+                cols = ", 2 columns" if int(l.get("columns") or 1) == 2 else ""
+                box.insert("end", f"{l['name']}   -   recognized by '{l['fingerprint']}'{cols}")
+            if not box.size():
+                box.insert("end", "(no layouts taught yet)")
+
+        def delete():
+            layouts = load_layouts()
+            sel = box.curselection()
+            if not sel or sel[0] >= len(layouts):
+                return
+            l = layouts[sel[0]]
+            if messagebox.askyesno("Delete layout", f"Delete the layout '{l['name']}'?", parent=dlg):
+                save_layouts([x for x in layouts if x is not l])
+                fill_box()
+                recheck_layouts()
+        fill_box()
+        b = ttk.Frame(f)
+        b.pack(fill="x")
+        ttk.Button(b, text="Delete selected", command=delete).pack(side="left")
+        ttk.Button(b, text="Close", command=dlg.destroy).pack(side="right")
 
     def on_pick(e=None):
         sel = lb.curselection()
@@ -2060,6 +2813,7 @@ def run_gui(initial=None):
     conv_btn.pack(side="left")
     ttk.Button(act, text="Save extracted text (troubleshoot selected PDF)",
                command=save_text).pack(side="left", padx=6)
+    ttk.Button(act, text="Taught layouts...", command=manage_layouts).pack(side="left")
     ocr_ok = "OCR available" if find_tesseract() else "OCR not installed"
     ttk.Label(act, text=ocr_ok, foreground="gray").pack(side="right")
 
