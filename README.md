@@ -100,7 +100,10 @@ where the columns are. You only do this once per school.
 2. Click **Teach layout...** above the PDF, then **drag a box around ONE course line**.
 3. A window lists each part of that line, and each part gets a coloured box on the PDF. Say what each part is:
    **Course number**, **Title**, **Hours**, **Grade**. Use **Dept** if the department (BIOL) is printed in a separate column from the number (1406),
-   **Term** if the term is printed on the course line, and **Ignore** for anything else (quality points, level, …).
+   **Term** if the term is printed on the course line, **School** if each course has its own college column
+   (e.g. a transfer-credit table), and **Ignore** for anything else (quality points, level, …).
+   **Tables with lines around the cells** are read cell by cell, so text that wraps inside a cell
+   ("Northeast / Lakeview / College", "PSYC / 2301") stays together. Just box the row, and every cell becomes one part.
    Pick from the lists, or click a part on the PDF to step through the choices. Course number and Hours are required.
 4. **Term heading:** if the term is printed as a heading above the courses, the nearest one is already filled in.
    If it's wrong, click **Click it on the PDF** and click the heading. A heading the program doesn't recognize
@@ -114,8 +117,10 @@ From then on, **every PDF that contains that text is read with the layout automa
 [layout: …] in the list). If the layout finds nothing in a PDF, the normal reading is used instead.
 - **Switch it off for one PDF:** in the preview, *Re-read / teach a PDF ▾* (or right-click a row) and choose
   a reading marked *without the taught layout*. *with the taught layout* switches it back on.
-- **Taught layouts...** in the main window lists the layouts and can delete them. Teaching again with the same
-  school name replaces the old one.
+- **Several tables on one transcript** (e.g. *Transfer Credit* and the school's own courses, with different columns):
+  teach one row from each table, using the same recognition text. When you save the second one, choose **Yes** to
+  *add* it. Both layouts are then used together.
+- **Taught layouts...** in the main window lists the layouts and can delete them.
 - Layouts are saved in `transcript_layouts.json` next to the program. It only contains column positions and the
   recognition text, never student data. Copy it to another computer to share the layouts.
 

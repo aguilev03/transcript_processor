@@ -410,7 +410,7 @@ def parse_lines(lines, default_school=None):
 # ---------------------------------------------------------------------------
 
 LAYOUTS_FILE = Path(__file__).with_name("transcript_layouts.json")
-ROLES = ["Course number", "Dept", "Title", "Hours", "Grade", "Term", "Ignore"]
+ROLES = ["Course number", "Dept", "Title", "Hours", "Grade", "Term", "School", "Ignore"]
 LAYOUT_CODE_RE = re.compile(r"^([A-Za-z]{2,5})\s*[-.\s]?\s*(\d{1,5}[A-Za-z]{0,2})\b")
 _match_text_cache = {}
 
@@ -480,6 +480,34 @@ def group_lines(words, ytol=3.0):
     return out
 
 
+def page_layout_data(page):
+    """(page width, free words, table rows) for a page. A table row is a list of cells
+    {'text', 'x0', 'x1', 'top', 'bottom'}; text that wraps inside a cell ('PSYC' / '2301') stays in that cell.
+    Free words are the words that are not inside a table row."""
+    words = page_words(page)
+    rows = []
+    try:
+        tables = page.find_tables() if words else []
+    except Exception:
+        tables = []
+    for tb in tables:
+        for row in tb.rows:
+            boxes = [c for c in row.cells if c]
+            if len(boxes) < 2 or max(b[3] for b in boxes) - min(b[1] for b in boxes) > 90:
+                continue                                  # not a normal table row (e.g. a whole-page frame)
+            cells = []
+            for b in boxes:
+                inside = [w for w in words if b[0] <= (w["x0"] + w["x1"]) / 2 <= b[2]
+                          and b[1] <= (w["top"] + w["bottom"]) / 2 <= b[3]]
+                if inside:
+                    cells.append({"text": " ".join(line_text(ws) for ws in group_lines(inside)),
+                                  "x0": b[0], "x1": b[2], "top": b[1], "bottom": b[3], "words": inside})
+            if len(cells) >= 2:
+                rows.append(cells)
+    used = {id(w) for r in rows for c in r for w in c["words"]}
+    return page.width, [w for w in words if id(w) not in used], rows
+
+
 def line_text(ws):
     return " ".join(w["text"] for w in ws)
 
@@ -507,20 +535,23 @@ def chunk_words(ws):
 def guess_role(text, taken):
     """First guess of what a chunk of a course line is (the user corrects it)."""
     t = text.strip("*#()[]")
-    if "Course number" not in taken and LAYOUT_CODE_RE.match(t) \
-            and LAYOUT_CODE_RE.match(t).group(1).upper() not in NOT_PREFIXES:
+    code = LAYOUT_CODE_RE.match(t)
+    if "Course number" not in taken and code and code.group(1).upper() not in NOT_PREFIXES \
+            and not normalize_term(t)[0]:
         return "Course number"
+    if "Term" not in taken and normalize_term(t)[0]:
+        return "Term"
+    if "School" not in taken and find_school(t):
+        return "School"
+    if "Grade" not in taken and (is_grade(t) or re.fullmatch(r"T[ABCDP][+-]?", t.upper())
+                                 or t.upper() in ("IN PROGRESS", "IP")):
+        return "Grade"
     if "Dept" not in taken and "Course number" not in taken and re.fullmatch(r"[A-Z]{2,5}", t):
         return "Dept"
     if "Course number" not in taken and "Dept" in taken and re.fullmatch(r"\d{1,5}[A-Z]{0,2}", t):
         return "Course number"
     if "Hours" not in taken and NUM_RE.match(t):
         return "Hours"
-    if "Grade" not in taken and (is_grade(t) or re.fullmatch(r"T[ABCDP][+-]?", t.upper())
-                                 or t.upper() in ("IN PROGRESS", "IP")):
-        return "Grade"
-    if "Term" not in taken and normalize_term(t)[0]:
-        return "Term"
     if "Title" not in taken and re.search(r"[A-Za-z]{3}", t):
         return "Title"
     return "Ignore"
@@ -616,6 +647,8 @@ def _layout_course(parts, layout):
     if parts.get("Term"):
         t, _ = normalize_term(parts["Term"])
         course["term"] = t or parts["Term"].strip()
+    if parts.get("School"):
+        course["school"] = find_school(parts["School"]) or parts["School"].strip()
     return course
 
 
@@ -624,7 +657,7 @@ def parse_with_layout(pdf_path, layout, default_school=None):
     Also tries the other page setting (1 or 2 columns), because one school can print both kinds."""
     taught = int(layout.get("columns") or 1)
     with pdfplumber.open(pdf_path) as pdf:
-        pages = [(page.width, page_words(page)) for page in pdf.pages]
+        pages = [page_layout_data(page) for page in pdf.pages]
     best = _parse_layout_pages(pages, layout, taught, default_school)
     other = _parse_layout_pages(pages, layout, 3 - taught, default_school)
     return other if len(other) > len(best) else best
@@ -635,16 +668,24 @@ def _parse_layout_pages(pages, layout, ncols, default_school=None):
     term_re = re.compile(layout["term_regex"], re.I) if layout.get("term_regex") else None
     school = default_school or layout.get("school") or ""
     rows, term = [], ""
-    for pno, (page_width, words) in enumerate(pages, 1):
+    for pno, (page_width, words, table_rows) in enumerate(pages, 1):
         w = page_width / ncols
         for k in range(ncols):
             off = k * w
-            half = [x for x in words if ncols == 1 or k * w <= (x["x0"] + x["x1"]) / 2 < (k + 1) * w]
+
+            def in_half(x0, x1):
+                return ncols == 1 or k * w <= (x0 + x1) / 2 < (k + 1) * w
+            # text lines and table rows, top to bottom
+            items = [(line_box(ws)[1], "line", ws) for ws in group_lines(
+                [x for x in words if in_half(x["x0"], x["x1"])])]
+            items += [(min(c["top"] for c in cells), "row", cells) for cells in table_rows
+                      if in_half(min(c["x0"] for c in cells), max(c["x1"] for c in cells))]
+            items.sort(key=lambda it: it[0])
             last = None
-            for ws in group_lines(half):
-                text = line_text(ws)
+            for _, kind, ws in items:
+                text = " ".join(x["text"] for x in ws)
                 parts = {}
-                for word in ws:
+                for word in ws:                           # words of a line, or cells of a table row
                     rel = dict(word, x0=word["x0"] - off, x1=word["x1"] - off)
                     b = _band_for(rel, bands)
                     if b:
@@ -653,23 +694,23 @@ def _parse_layout_pages(pages, layout, ncols, default_school=None):
                 if course:
                     if course["term"]:
                         term = course["term"]
-                    course.update(term=course["term"] or term, school=school, page=pno,
-                                  bbox=line_box(ws))
+                    course.update(term=course["term"] or term, school=course.get("school") or school,
+                                  page=pno, bbox=line_box(ws))
                     rows.append(course)
-                    last = (course, ws)
+                    last = (course, ws) if kind == "line" else None
                     continue
                 t = None
                 if term_re:
                     m = term_re.search(text)
                     if m:
                         t = normalize_term(m.group(0))[0] or m.group(0).strip()
-                if not t:
+                if not t and kind == "line":
                     t, _ = normalize_term(text)
                 if t:
                     term, last = t, None
                     continue
                 # wrapped title: only title text, just below the course line
-                if last and set(parts) == {"Title"} and not NOISE_WORDS.search(text) \
+                if last and kind == "line" and set(parts) == {"Title"} and not NOISE_WORDS.search(text) \
                         and line_box(ws)[1] - line_box(last[1])[3] < 2 * (ws[0]["bottom"] - ws[0]["top"]) + 4:
                     c = last[0]
                     c["title"] = f"{c['title']} {parts['Title']}".strip()
@@ -700,14 +741,38 @@ def match_text(pdf_path):
     return _match_text_cache[key]
 
 
-def find_layout(pdf_path, layouts=None):
-    """The taught layout whose recognition text appears in this PDF (longest text wins), or None."""
+def find_layouts(pdf_path, layouts=None):
+    """All taught layouts whose recognition text appears in this PDF (a school can have several,
+    e.g. one for transfer credit and one for its own courses)."""
     layouts = load_layouts() if layouts is None else layouts
     if not layouts:
-        return None
+        return []
     text = match_text(pdf_path)
     hits = [l for l in layouts if _squash(l.get("fingerprint")) and _squash(l["fingerprint"]) in text]
-    return max(hits, key=lambda l: len(_squash(l["fingerprint"]))) if hits else None
+    return sorted(hits, key=lambda l: -len(_squash(l["fingerprint"])))
+
+
+def find_layout(pdf_path, layouts=None):
+    hits = find_layouts(pdf_path, layouts)
+    return hits[0] if hits else None
+
+
+def layout_names(layouts):
+    return ", ".join(f"'{l['name']}'" for l in layouts)
+
+
+def _overlaps(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def parse_with_layouts(pdf_path, layouts, default_school=None):
+    rows = []
+    for layout in layouts:
+        for r in parse_with_layout(pdf_path, layout, default_school):
+            if not any(o["page"] == r["page"] and _overlaps(o["bbox"], r["bbox"]) for o in rows):
+                rows.append(r)
+    rows.sort(key=lambda r: (r["page"], r["bbox"][1], r["bbox"][0]))
+    return rows
 
 
 def parse_pdf(pdf_path, columns=1, default_school=None, force_ocr=False, log=print,
@@ -720,16 +785,16 @@ def parse_pdf(pdf_path, columns=1, default_school=None, force_ocr=False, log=pri
         file_school = default_school
 
     best, best_method, text_chars = [], None, 0
-    layout = find_layout(pdf_path) if use_layout else None
-    if layout:
+    layouts = find_layouts(pdf_path) if use_layout else []
+    if layouts:
+        names = layout_names(layouts)
         try:
-            best = parse_with_layout(pdf_path, layout, default_school)
-            best_method = f"taught layout '{layout['name']}'"
+            best = parse_with_layouts(pdf_path, layouts, default_school)
+            best_method = f"taught layout {names}"
         except Exception as e:
-            log(f"  (taught layout '{layout['name']}' failed: {e})")
+            log(f"  (taught layout {names} failed: {e})")
         if not best:
-            log(f"  {pdf_path.name}: the taught layout '{layout['name']}' found no courses; "
-                f"using the normal reading.")
+            log(f"  {pdf_path.name}: the taught layout {names} found no courses; using the normal reading.")
     methods = [] if best else ["ocr"] if force_ocr else ["text", "layout", "tight"]
     for method in methods:
         try:
@@ -1449,7 +1514,7 @@ class PdfViewer:
 
     # -- teaching a layout: drag a box around one course line, then say what each part is --
     ROLE_COLORS = {"Course number": "#d62728", "Dept": "#ff7f0e", "Title": "#1f77b4", "Hours": "#2ca02c",
-                   "Grade": "#9467bd", "Term": "#8c564b", "Ignore": "#7f7f7f"}
+                   "Grade": "#9467bd", "Term": "#8c564b", "School": "#e377c2", "Ignore": "#7f7f7f"}
 
     def _to_pdf(self, e):
         z = self.view["zoom"]
@@ -1526,6 +1591,7 @@ class PdfViewer:
         if bx[2] - bx[0] < 10 or bx[3] - bx[1] < 3:
             return
         t["page"] = self.view["page"]
+        t["rows"] = []
         self.canvas.config(cursor="watch")
         self.canvas.update_idletasks()
         try:
@@ -1533,11 +1599,12 @@ class PdfViewer:
                 page = doc.pages[t["page"] - 1]
                 t["page_w"] = page.width
                 t["words"] = page_words(page)
+                t["rows"] = page_layout_data(page)[2]
                 t["ocr"] = not page.extract_words()
                 if t["page"] != 1:
-                    t["first_words"] = page_words(doc.pages[0])
+                    t["first_words"] = page_layout_data(doc.pages[0])[1]       # not table cells
                 else:
-                    t["first_words"] = t["words"]
+                    t["first_words"] = page_layout_data(page)[1]
         except Exception as ex:
             messagebox.showerror("Teach a layout", f"Could not read this page:\n{ex}", parent=self.canvas)
             self.end_teach()
@@ -1556,10 +1623,25 @@ class PdfViewer:
             if not t["words"]:
                 self.end_teach()
             return
-        line = max(group_lines(inside), key=len)          # several lines in the box: use the fullest
-        t["chunks"] = chunk_words(line)
+        row = self._t_table_row(bx)
+        if row:                                           # a table row: one part per cell
+            t["chunks"] = [{k: c[k] for k in ("text", "x0", "x1", "top", "bottom")} for c in row]
+        else:
+            line = max(group_lines(inside), key=len)      # several lines in the box: use the fullest
+            t["chunks"] = chunk_words(line)
         t["stage"] = "assign"
         self._teach_dialog()
+
+    def _t_table_row(self, bx):
+        """The table row the box covers most (if the box is on a ruled table)."""
+        best, best_cover = None, 0.0
+        for cells in self.teach.get("rows", []):
+            top, bottom = min(c["top"] for c in cells), max(c["bottom"] for c in cells)
+            overlap = min(bottom, bx[3]) - max(top, bx[1])
+            cover = overlap / max(1.0, min(bottom - top, bx[3] - bx[1]))
+            if cover > 0.5 and cover > best_cover:
+                best, best_cover = cells, cover
+        return best
 
     def _t_lines(self, words):
         return [(line_text(ws), line_box(ws)) for ws in group_lines(words)]
@@ -1648,15 +1730,15 @@ class PdfViewer:
         above = [(text, b) for text, b in self._t_lines(t["words"]) if b[3] <= t["chunks"][0]["top"] + 1]
         term_guess = ""
         for text, b in reversed(above):
-            if normalize_term(text)[0] or re.search(r"\b(term|semester|session|quarter)\b", text, re.I):
+            if normalize_term(text)[0] or (re.search(r"\b(term|semester|session|quarter)\b", text, re.I)
+                                           and re.search(r"\d", text)):
                 term_guess = text
                 break
         # school + recognition text: first line on page 1 that names a school
         first_lines = [text for text, _ in self._t_lines(t["first_words"])]
-        fp_guess = next((x for x in first_lines if re.search(
-            r"\b(college|university|institute|academy|district|school)\b", x, re.I)), "")
-        school_guess = (find_school(fp_guess) or find_school(" ".join(first_lines[:15]))
-                        or find_school(Path(t["pdf"]).stem.replace("_", " ")) or fp_guess)
+        # only a confident guess (a short school-name line at the top); otherwise the user clicks it
+        fp_guess = next((x for x in first_lines[:8] if find_school(x) and len(x.split()) <= 6), "")
+        school_guess = find_school(fp_guess) or find_school(Path(t["pdf"]).stem.replace("_", " ")) or ""
         # side-by-side pages? (other text at the same height in the other half of the page)
         bx, half = t["box"], t["page_w"] / 2
         in_left = bx[2] <= half + 10
@@ -1710,8 +1792,9 @@ class PdfViewer:
             off = half if (ncols == 2 and in_right) else 0.0
             school = school_var.get().strip()
             fp = re.sub(r"\s+", " ", fp_var.get()).strip()
+            term_example = "" if "Term" in roles else term_var.get()
             layout = make_layout(school or fp[:40] or Path(t["pdf"]).stem, school, fp, t["chunks"], roles,
-                                 columns=ncols, col_offset=off, term_example=term_var.get())
+                                 columns=ncols, col_offset=off, term_example=term_example)
             layout["ocr"] = bool(t.get("ocr"))
             return layout
 
@@ -1754,10 +1837,22 @@ class PdfViewer:
                                        "PDF, so it can't be used to recognize it. Pick other text.", parent=dlg)
                 return
             layouts = load_layouts()
-            same = [l for l in layouts if l["name"].lower() == layout["name"].lower()]
-            if same and not messagebox.askyesno("Teach a layout", f"A layout called '{layout['name']}' "
-                                                "already exists. Replace it?", parent=dlg):
-                return
+            same = [l for l in layouts if l["name"].lower() == layout["name"].lower()
+                    or _squash(l["fingerprint"]) == _squash(fp)]
+            if same:
+                ans = messagebox.askyesnocancel(
+                    "Teach a layout", f"There is already a layout for these transcripts "
+                    f"({layout_names(same)}).\n\nYES = keep it and ADD this one too (e.g. this is a different "
+                    f"table on the same transcript, like transfer credit vs. the school's own courses)\n"
+                    f"NO = REPLACE the old one with this one", parent=dlg)
+                if ans is None:
+                    return
+                if ans:
+                    names = {l["name"].lower() for l in layouts}
+                    base, n = layout["name"], 2
+                    while layout["name"].lower() in names:
+                        layout["name"], n = f"{base} ({n})", n + 1
+                    same = []
             layouts = [l for l in layouts if l not in same] + [layout]
             try:
                 save_layouts(layouts)
@@ -2036,10 +2131,10 @@ def open_review(root, results, log=print, pdf_lists=None):
 
     def add_reread_items(menu, tab, pdf, prefix="", extras=False):
         current_mode = tab["read_as"].get(str(pdf))           # only known after a re-read here
-        layout = find_layout(pdf)
+        layout = find_layouts(pdf)
         if layout:
             mark = "  (current)" if current_mode == "layout" else ""
-            menu.add_command(label=f"{prefix}with the taught layout '{layout['name']}'{mark}",
+            menu.add_command(label=f"{prefix}with the taught layout {layout_names(layout)}{mark}",
                              command=lambda: reread(tab, pdf, 1, False, True))
             menu.add_separator()
         for label, ncols, ocr in READ_MODES:
@@ -2078,8 +2173,8 @@ def open_review(root, results, log=print, pdf_lists=None):
         pdf = str(pdf)
         old = [r for r in tab["rows"] if (r.get("_src") or (None,))[0] == pdf]
         if use_layout:
-            layout = find_layout(pdf)
-            how = f"with the taught layout '{layout['name']}'" if layout else "with the taught layout"
+            layout = find_layouts(pdf)
+            how = f"with the taught layout {layout_names(layout)}" if layout else "with the taught layout"
         else:
             how = [lbl for lbl, n, o in READ_MODES if (n, o) == (ncols, ocr)][0]
         if confirm and old and not messagebox.askyesno(
@@ -2613,7 +2708,7 @@ def run_gui(initial=None):
             for p in new:
                 if flags.get(p) is None:
                     flags[p] = pdf_flag(p)
-                layout_of[p] = (find_layout(p, layouts) or {}).get("name")
+                layout_of[p] = ", ".join(l["name"] for l in find_layouts(p, layouts))
             root.after(0, lambda: refresh(keep=[pdfs[i] for i in lb.curselection() if i < len(pdfs)]))
         threading.Thread(target=work, daemon=True).start()
 
