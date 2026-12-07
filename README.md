@@ -26,6 +26,9 @@ You can also drag PDF files onto the .bat file (or the shortcut) to open the win
    automatically, so you can go through the list quickly.
    - PDFs whose text says **"unofficial"** are labelled **UNOFFICIAL?** in red. **Remove UNOFFICIAL (n)** removes
      all of them at once. Always check with the preview: a transcript can mention the word without being unofficial.
+   - **Unofficial processing:** tick **Unofficial processing (skip the UNOFFICIAL check)** when you're working
+     with unofficial transcripts on purpose. The red labels and the Remove UNOFFICIAL button go away, and the window title
+     says UNOFFICIAL PROCESSING. The setting is remembered next time; untick it to switch the check back on.
    - **[scanned]** (yellow) means the PDF is a picture with no text. It can only be checked by eye, and it needs OCR to be read.
 2. Choose an output option:
    - **Combine ALL listed PDFs into one CSV**: one student who has several transcripts (e.g. NVC + St. Mary's).

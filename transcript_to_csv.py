@@ -1852,8 +1852,10 @@ def run_gui(initial=None):
     paned.add(viewer_frame, minsize=300, stretch="always")
     pv = PdfViewer(viewer_frame, hint="Click a PDF in the list to preview it here.", min_fit_zoom=0.3)
 
-    ttk.Label(frm, text="Transcript PDFs (click one to preview it; red = says UNOFFICIAL):").grid(
-        row=0, column=0, columnspan=4, sticky="w")
+    # "Unofficial processing" turns the UNOFFICIAL check off (remembered between runs)
+    unofficial_mode = tk.BooleanVar(value=bool(load_settings().get("unofficial_mode", False)))
+    header = ttk.Label(frm, text="")
+    header.grid(row=0, column=0, columnspan=4, sticky="w")
     list_frame = ttk.Frame(frm)
     list_frame.grid(row=1, column=0, columnspan=4, sticky="nsew")
     lb = tk.Listbox(list_frame, selectmode="extended", height=10, activestyle="none",
@@ -1869,17 +1871,31 @@ def run_gui(initial=None):
               "unreadable": ("#c00000", "#fde2e2")}
 
     def refresh(keep=()):
+        bypass = unofficial_mode.get()
         lb.delete(0, "end")
         for i, p in enumerate(pdfs):
             flag = flags.get(p)
+            if bypass and flag == "unofficial":
+                flag = ""                                  # unofficial processing: don't flag
             lb.insert("end", f"{LABELS.get(flag, '')}{p.name}      ({p.parent})")
             if flag in COLORS:
                 lb.itemconfig(i, foreground=COLORS[flag][0], background=COLORS[flag][1])
             if p in keep:
                 lb.selection_set(i)
-        n_unoff = sum(1 for p in pdfs if flags.get(p) == "unofficial")
-        unoff_btn.config(text=f"Remove UNOFFICIAL ({n_unoff})")
-        unoff_btn.state(["!disabled"] if n_unoff else ["disabled"])
+        if bypass:
+            unoff_btn.pack_forget()
+            header.config(text="Transcript PDFs (click one to preview it)   -   UNOFFICIAL PROCESSING: "
+                               "unofficial transcripts are accepted", foreground="#1a5fb4")
+            root.title("Transcript PDF to CSV  (offline)  -  UNOFFICIAL PROCESSING")
+        else:
+            if not unoff_btn.winfo_ismapped():
+                unoff_btn.pack(side="left", after=clear_btn, padx=(0, 4))
+            n_unoff = sum(1 for p in pdfs if flags.get(p) == "unofficial")
+            unoff_btn.config(text=f"Remove UNOFFICIAL ({n_unoff})")
+            unoff_btn.state(["!disabled"] if n_unoff else ["disabled"])
+            header.config(text="Transcript PDFs (click one to preview it; red = says UNOFFICIAL):",
+                          foreground="")
+            root.title("Transcript PDF to CSV  (offline)")
 
     def check_flags(new):
         """Look inside newly added PDFs (in the background) for the word 'unofficial'."""
@@ -1961,9 +1977,16 @@ def run_gui(initial=None):
     ttk.Button(btns, text="Add PDFs...", command=add_files).pack(side="left")
     ttk.Button(btns, text="Add folder...", command=add_folder).pack(side="left", padx=4)
     ttk.Button(btns, text="Remove selected", command=remove_sel).pack(side="left")
-    ttk.Button(btns, text="Clear list", command=clear).pack(side="left", padx=4)
+    clear_btn = ttk.Button(btns, text="Clear list", command=clear)
+    clear_btn.pack(side="left", padx=4)
     unoff_btn = ttk.Button(btns, text="Remove UNOFFICIAL (0)", command=remove_unofficial)
-    unoff_btn.pack(side="left")
+    unoff_btn.pack(side="left", padx=(0, 4))
+
+    def toggle_unofficial():
+        save_settings(unofficial_mode=unofficial_mode.get())
+        refresh(keep=[pdfs[i] for i in lb.curselection() if i < len(pdfs)])
+    ttk.Checkbutton(btns, text="Unofficial processing (skip the UNOFFICIAL check)",
+                    variable=unofficial_mode, command=toggle_unofficial).pack(side="left", padx=(8, 0))
 
     group = tk.StringVar(value="all")
     opts = ttk.LabelFrame(frm, text="Output", padding=6)
